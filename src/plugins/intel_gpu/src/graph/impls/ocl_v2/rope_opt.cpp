@@ -50,6 +50,24 @@ size_t get_vec_size(const RuntimeParams& params) {
     return vec_size;
 }
 
+// RotateHalf and RotateInterleaved take the head width from the data: fusions such as RoPEFusionGPTNEOX set
+// config.head_size to rotary_ndims, and RoPEFusionIOSlicing keeps it while widening the input to the whole head.
+size_t get_head_size(const RuntimeParams& params) {
+    const auto& config = params.typed_desc<rope>()->config;
+    if (config.is_qwen || config.is_chatglm || config.is_ltx_video) {
+        return config.head_size;
+    }
+    const auto& out_shape = params.get_output_layout(0).get_partial_shape();
+    if (out_shape.rank().is_static() && out_shape.size() > 0 && out_shape[out_shape.size() - 1].is_static()) {
+        return static_cast<size_t>(out_shape[out_shape.size() - 1].get_length());
+    }
+    return config.head_size;
+}
+
+// Heads of at most this many work items reduce the fused RMSNorm with sub-group shuffles and can share a workgroup;
+// larger heads take one workgroup each and reduce in local memory (see rope_opt.cl).
+constexpr size_t rms_sub_group_size = 16;
+
 // The fused RMSNorm reduction relies on the non-reversed GWS layout, which is only used when VEC_SIZE > 1.
 bool fused_rms_enabled(const RuntimeParams& params) {
     if (!params.typed_desc<rope>()->fuse_rms_norm) {
@@ -69,14 +87,18 @@ protected:
         auto desc = params.typed_desc<rope>();
 
         auto in_l = params.input_layouts[0];
-        jit.make("HEAD_SIZE", desc->config.head_size);
+        const auto head_size = get_head_size(params);
+        jit.make("HEAD_SIZE", head_size);
         jit.make("ROTARY_NDIMS", desc->config.rotary_ndims);
         jit.make("HALF_ROTARY_NDIMS", desc->config.rotary_ndims / 2);
         jit.make("COS_SIN_TABLE_OFFSET", (desc->config.cos_sin_ndims == (desc->config.rotary_ndims / 2)) ? 0 : desc->config.rotary_ndims / 2);
         jit.make("HEAD_COUNT", desc->config.head_cnt);
 
-        if (desc->config.head_size > desc->config.rotary_ndims) {
+        if (head_size > desc->config.rotary_ndims) {
             jit.make("ENABLE_IO_COPY", true);
+            if (params.get_input_layout(0).data_type != params.get_output_layout(0).data_type) {
+                jit.make("IO_COPY_CONVERT", true);
+            }
         }
 
         if (desc->gather_rank > 0) {
@@ -122,10 +144,14 @@ protected:
         }
         jit.make("VEC_SIZE", get_vec_size(params));
         if (fused_rms_enabled(params)) {
-            // One workgroup owns a whole head along gws[2], so the RMS reduction is workgroup-local.
+            // The work items of one head are adjacent along gws[2] in one workgroup.
+            const size_t rms_workers = desc->config.rotary_ndims / (2 * get_vec_size(params));
             jit.make("FUSE_RMS_NORM", true);
             jit.make("RMS_EPSILON", desc->rms_epsilon);
-            jit.make("RMS_WORKERS", desc->config.rotary_ndims / (2 * get_vec_size(params)));
+            jit.make("RMS_WORKERS", rms_workers);
+            if (rms_workers <= rms_sub_group_size) {
+                jit.make("RMS_SUB_GROUP_SIZE", rms_sub_group_size);
+            }
         }
         if (in_l.data_type == ov::element::bf16) {
             jit.add(make_type_jit_constants("ACCUMULATOR", ov::element::f32));
@@ -214,8 +240,27 @@ protected:
 
                 // We need to set the 1st local workgroup size as large as possible for better performance.
                 if (fused_rms_enabled(params)) {
-                    // Keep every work item of one head in a single workgroup for the RMS reduction.
-                    wgs.local = {1, 1, cfg.rotary_ndims / (2 * vec_size)};
+                    // A head's work items share a workgroup for the RMS reduction. One head per workgroup leaves most
+                    // SIMD lanes idle when a head has only a few work items, so heads reduced with sub-group shuffles
+                    // are packed into one sub-group: first whole heads along gws[2], then along gws[1], which holds
+                    // the heads when the input is laid out as [tokens, heads, 1, head_size].
+                    const size_t rms_workers = cfg.rotary_ndims / (2 * vec_size);
+                    size_t heads_along_2 = 1;
+                    size_t heads_along_1 = 1;
+                    if (rms_workers <= rms_sub_group_size) {
+                        const auto largest_divisor = [](size_t count, size_t limit) {
+                            size_t best = 1;
+                            for (size_t n = 2; n <= std::min(count, limit); ++n) {
+                                if (count % n == 0) {
+                                    best = n;
+                                }
+                            }
+                            return best;
+                        };
+                        heads_along_2 = largest_divisor(wgs.global[2] / rms_workers, rms_sub_group_size / rms_workers);
+                        heads_along_1 = largest_divisor(wgs.global[1], rms_sub_group_size / (heads_along_2 * rms_workers));
+                    }
+                    wgs.local = {1, heads_along_1, heads_along_2 * rms_workers};
                 } else if (vec_size == 1) {
                     auto get_max_lws = [](size_t gws, size_t max_workgroup_size) -> size_t {
                         size_t val = 1;
