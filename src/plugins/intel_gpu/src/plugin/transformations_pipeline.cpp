@@ -88,8 +88,9 @@
 #include "plugin/transformations/clamp_fp16_output.hpp"
 #include "plugin/transformations/convert_convolution.hpp"
 #include "plugin/transformations/convert_fc_to_compressed.hpp"
-#include "plugin/transformations/convert_gated_residual_scale_layout.hpp"
+#include "transformations/op_conversions/convert_gated_residual_to_compressed.hpp"
 #include "transformations/op_conversions/convert_grouped_matmul_to_compressed.hpp"
+#include "transformations/common_optimizations/gated_residual_fusion.hpp"
 #include "plugin/transformations/convert_matmul_to_fc.hpp"
 #include "plugin/transformations/fuse_moe_shared_expert.hpp"
 #include "plugin/transformations/batch_replicated_branches.hpp"
@@ -964,9 +965,19 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
     // The fusion also hides the Add / MatMul ops that the activation scaling has to rescale, so it is skipped then.
     const bool fp16_activation_scaling = config.get_activations_scale_factor() > 0.F && infer_precision == ov::element::f16;
     if (cldnn::gated_residual_caps::is_device_supported(device_info) && !fp16_activation_scaling) {
-        manager.register_pass<ov::intel_gpu::GatedResidualFusion>(cldnn::gated_residual_caps::uses_dpas_kernels(device_info, config));
-        // The fusion keeps the scales / zero points in the operation layout [N, G]; the kernels read [G, N].
-        manager.register_pass<ov::intel_gpu::ConvertGatedResidualScaleLayout>();
+        // The READ fusion is the common one; what the GPU kernels can run is decided by the callbacks, so that every fused
+        // node has an implementation (f16, branch count, geometry, compressed forms).
+        const bool systolic = cldnn::gated_residual_caps::uses_dpas_kernels(device_info, config);
+        manager.register_pass<ov::pass::GatedResidualReadFusion>();
+        pass_config->set_callback<ov::pass::GatedResidualReadFusion>([systolic](const_node_ptr& node) -> bool {
+            return !ov::intel_gpu::is_gated_residual_read_supported(node, systolic);
+        });
+        manager.register_pass<ov::intel_gpu::GatedResidualWriteFusion>();
+        // Weights that stay decompression subgraphs are the f16 floating-point form, which every kernel takes.
+        manager.register_pass<ov::pass::ConvertGatedResidualToCompressed>(
+            ov::element::TypeVector{ov::element::i4, ov::element::u4, ov::element::i8, ov::element::u8},
+            ov::intel_gpu::is_gated_residual_compressed_read_supported);
+        manager.register_pass<ov::intel_gpu::ConvertGatedResidualToGPUInternal>();
     }
 
     // This Validate is needed for proper data type propagation after applying IncreasePositionIdsPrecision pass

@@ -39,7 +39,8 @@
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/pass/manager.hpp"
 #include "ov_ops/rms.hpp"
-#include "plugin/transformations/convert_gated_residual_scale_layout.hpp"
+#include "transformations/common_optimizations/gated_residual_fusion.hpp"
+#include "transformations/op_conversions/convert_gated_residual_to_compressed.hpp"
 #include "transformations/init_node_info.hpp"
 #include "transformations/rt_info/fused_names_attribute.hpp"
 
@@ -48,6 +49,22 @@ using namespace ov::intel_gpu;
 namespace caps = cldnn::gated_residual_caps;
 
 namespace {
+
+/// The READ part of the GPU pipeline: the common fusion with the GPU callbacks, the compressed form, and the lowering to
+/// the GPU operation.
+void register_gr_read(ov::pass::Manager& manager, bool systolic = false, bool lower = true) {
+    manager.register_pass<ov::pass::GatedResidualReadFusion>();
+    manager.get_pass_config()->set_callback<ov::pass::GatedResidualReadFusion>([systolic](const std::shared_ptr<const ov::Node>& node) {
+        return !is_gated_residual_read_supported(node, systolic);
+    });
+    manager.register_pass<ov::pass::ConvertGatedResidualToCompressed>(
+        ov::element::TypeVector{ov::element::i4, ov::element::u4, ov::element::i8, ov::element::u8},
+        is_gated_residual_compressed_read_supported);
+    if (lower) {
+        manager.register_pass<ConvertGatedResidualToGPUInternal>();
+    }
+}
+
 
 constexpr int64_t C = 4;
 constexpr int64_t D = 64;
@@ -258,7 +275,7 @@ std::shared_ptr<op::GatedResidual> run_read_fusion(const ov::Output<ov::Node>& w
     auto mixed = build_gr_read_with_weights(residual, w_down, w_up);
     auto model = std::make_shared<ov::Model>(ov::OutputVector{mixed}, ov::ParameterVector{residual});
     ov::pass::Manager manager;
-    manager.register_pass<GatedResidualReadFusion>(systolic);
+    register_gr_read(manager, systolic);
     manager.run_passes(model);
     std::shared_ptr<op::GatedResidual> found;
     for (const auto& node : model->get_ops()) {
@@ -277,12 +294,12 @@ void expect_compressed(const std::shared_ptr<op::GatedResidual>& gr, const ov::e
     EXPECT_EQ(gr->get_input_shape(op::GatedResidual::ReadInputIdx::W_DOWN), (ov::Shape{static_cast<size_t>(LQ), static_cast<size_t>(C * D)}));
     EXPECT_EQ(gr->get_input_shape(op::GatedResidual::ReadInputIdx::W_UP), (ov::Shape{static_cast<size_t>(C * D), static_cast<size_t>(LQ)}));
     EXPECT_EQ(gr->get_input_element_type(op::GatedResidual::ReadInputIdx::SCALE_DOWN), ov::element::f16);
-    EXPECT_EQ(gr->get_input_shape(op::GatedResidual::ReadInputIdx::SCALE_DOWN), (ov::Shape{static_cast<size_t>(LQ), groups_down}));
-    EXPECT_EQ(gr->get_input_shape(op::GatedResidual::ReadInputIdx::SCALE_UP), (ov::Shape{static_cast<size_t>(C * D), groups_up}));
+    EXPECT_EQ(gr->get_input_shape(op::GatedResidual::ReadInputIdx::SCALE_DOWN), (ov::Shape{groups_down, static_cast<size_t>(LQ)}));
+    EXPECT_EQ(gr->get_input_shape(op::GatedResidual::ReadInputIdx::SCALE_UP), (ov::Shape{groups_up, static_cast<size_t>(C * D)}));
     if (has_zp) {
         EXPECT_EQ(gr->get_input_element_type(op::GatedResidual::ReadInputIdx::ZP_DOWN), wt);
         EXPECT_EQ(gr->get_input_element_type(op::GatedResidual::ReadInputIdx::ZP_UP), wt);
-        EXPECT_EQ(gr->get_input_shape(op::GatedResidual::ReadInputIdx::ZP_UP), (ov::Shape{static_cast<size_t>(C * D), groups_up}));
+        EXPECT_EQ(gr->get_input_shape(op::GatedResidual::ReadInputIdx::ZP_UP), (ov::Shape{groups_up, static_cast<size_t>(C * D)}));
     }
 }
 
@@ -294,7 +311,7 @@ TEST(gated_residual_fusion, gated_residual_read_is_fused) {
     auto model = std::make_shared<ov::Model>(ov::OutputVector{mixed}, ov::ParameterVector{residual});
 
     ov::pass::Manager manager;
-    manager.register_pass<GatedResidualReadFusion>();
+    register_gr_read(manager);
     manager.run_passes(model);
 
     ASSERT_EQ(count_gated_residual(model), 1u);
@@ -319,7 +336,7 @@ TEST(gated_residual_fusion, gated_residual_read_requires_both_inv_c_scalings) {
     auto model = std::make_shared<ov::Model>(ov::OutputVector{mixed}, ov::ParameterVector{residual});
 
     ov::pass::Manager manager;
-    manager.register_pass<GatedResidualReadFusion>();
+    register_gr_read(manager);
     manager.run_passes(model);
 
     ASSERT_EQ(count_gated_residual(model), 0u) << "the generic graph must be preserved when 1/C is missing";
@@ -334,7 +351,7 @@ TEST(gated_residual_fusion, scale_behind_minimum_is_not_a_constant) {
     auto model = std::make_shared<ov::Model>(ov::OutputVector{mixed}, ov::ParameterVector{residual, limit});
 
     ov::pass::Manager manager;
-    manager.register_pass<GatedResidualReadFusion>();
+    register_gr_read(manager);
     manager.run_passes(model);
 
     ASSERT_EQ(count_gated_residual(model), 0u);
@@ -347,7 +364,7 @@ TEST(gated_residual_fusion, gated_residual_read_rejects_unsupported_branch_count
     auto model = std::make_shared<ov::Model>(ov::OutputVector{mixed}, ov::ParameterVector{residual});
 
     ov::pass::Manager manager;
-    manager.register_pass<GatedResidualReadFusion>();
+    register_gr_read(manager);
     manager.run_passes(model);
 
     ASSERT_EQ(count_gated_residual(model), 0u) << "only C == 4 is supported by the first version";
@@ -362,7 +379,7 @@ TEST(gated_residual_fusion, gated_residual_read_decomposed_form_is_fused) {
     auto model = std::make_shared<ov::Model>(ov::OutputVector{mixed}, ov::ParameterVector{residual});
 
     ov::pass::Manager manager;
-    manager.register_pass<GatedResidualReadFusion>();
+    register_gr_read(manager);
     manager.run_passes(model);
 
     ASSERT_EQ(count_gated_residual(model), 1u);
@@ -389,7 +406,7 @@ TEST(gated_residual_fusion, gated_residual_read_operand_order_is_irrelevant) {
         auto model = std::make_shared<ov::Model>(ov::OutputVector{mixed}, ov::ParameterVector{residual});
 
         ov::pass::Manager manager;
-        manager.register_pass<GatedResidualReadFusion>();
+        register_gr_read(manager);
         manager.run_passes(model);
 
         ASSERT_EQ(count_gated_residual(model), 1u) << (decomposed ? "decomposed" : "fused_rms");
@@ -404,7 +421,7 @@ TEST(gated_residual_fusion, gated_residual_read_scalar_operand_position_is_irrel
         auto model = std::make_shared<ov::Model>(ov::OutputVector{mixed}, ov::ParameterVector{residual});
 
         ov::pass::Manager manager;
-        manager.register_pass<GatedResidualReadFusion>();
+        register_gr_read(manager);
         manager.run_passes(model);
 
         ASSERT_EQ(count_gated_residual(model), 1u) << (down_first ? "down scale" : "mix scale");
@@ -420,7 +437,7 @@ TEST_P(gated_residual_fusion_folded_gain, gated_residual_read_gets_a_unit_gain) 
     auto model = std::make_shared<ov::Model>(ov::OutputVector{mixed}, ov::ParameterVector{residual});
 
     ov::pass::Manager manager;
-    manager.register_pass<GatedResidualReadFusion>();
+    register_gr_read(manager);
     manager.run_passes(model);
 
     ASSERT_EQ(count_gated_residual(model), 1u);
@@ -630,7 +647,7 @@ TEST_P(gated_residual_fusion_dynamic_split, gated_residual_read_rank3_dynamic_is
     auto model = std::make_shared<ov::Model>(ov::OutputVector{mixed}, ov::ParameterVector{residual});
 
     ov::pass::Manager manager;
-    manager.register_pass<GatedResidualReadFusion>();
+    register_gr_read(manager);
     manager.run_passes(model);
 
     ASSERT_EQ(count_gated_residual(model), 1u);
@@ -682,7 +699,7 @@ TEST(gated_residual_fusion, gated_residual_read_rejects_rank_changing_split) {
     auto model = std::make_shared<ov::Model>(ov::OutputVector{mixed}, ov::ParameterVector{residual});
 
     ov::pass::Manager manager;
-    manager.register_pass<GatedResidualReadFusion>();
+    register_gr_read(manager);
     manager.run_passes(model);
 
     ASSERT_EQ(count_gated_residual(model), 0u);
@@ -696,7 +713,7 @@ TEST(gated_residual_fusion, gated_residual_read_rejects_f32) {
     auto model = std::make_shared<ov::Model>(ov::OutputVector{mixed}, ov::ParameterVector{residual});
 
     ov::pass::Manager manager;
-    manager.register_pass<GatedResidualReadFusion>();
+    register_gr_read(manager);
     manager.run_passes(model);
 
     ASSERT_EQ(count_gated_residual(model), 0u);
@@ -810,7 +827,15 @@ TEST(gated_residual_fusion, scalar_symmetric_zero_point_is_the_signed_form_witho
     EXPECT_EQ(signed_zp->get_input_size(), 4u);
 }
 
-TEST(gated_residual_fusion, compressed_scale_keeps_the_operation_layout) {
+TEST(gated_residual_fusion, scalar_zero_points_that_normalize_differently_keep_the_decompressed_form) {
+    const size_t cd = C * D;
+    // W_down becomes the signed form (midpoint), W_up stays unsigned (zero): the op has one weight type, so nothing is compressed.
+    auto gr = run_read_fusion(make_decompressed(ov::element::u4, LQ, cd, 32, false, true, 8), make_decompressed(ov::element::u4, cd, LQ, 32, false, true, 0), true);
+    ASSERT_NE(gr, nullptr);
+    EXPECT_EQ(gr->get_input_size(), 4u);
+}
+
+TEST(gated_residual_fusion, compressed_scale_is_transposed_to_the_kernel_layout) {
     const size_t cd = C * D;
     const size_t g = cd / 32;
     // scale[n, g] = n * 10 + g
@@ -830,36 +855,48 @@ TEST(gated_residual_fusion, compressed_scale_keeps_the_operation_layout) {
     expect_compressed(gr, ov::element::u4, g, LQ / 32);
     auto scale = ov::as_type_ptr<ov::op::v0::Constant>(gr->get_input_node_shared_ptr(op::GatedResidual::ReadInputIdx::SCALE_DOWN));
     ASSERT_NE(scale, nullptr);
-    EXPECT_EQ(scale->get_shape(), (ov::Shape{static_cast<size_t>(LQ), g}));
-    EXPECT_EQ(scale->cast_vector<float>(), scale_ng) << "the fusion passes the checkpoint's [N, G] scale through";
+    EXPECT_EQ(scale->get_shape(), (ov::Shape{g, static_cast<size_t>(LQ)}));
+    std::vector<float> scale_gn(scale_ng.size());
+    for (size_t n = 0; n < static_cast<size_t>(LQ); n++) {
+        for (size_t i = 0; i < g; i++) {
+            scale_gn[i * LQ + n] = scale_ng[n * g + i];
+        }
+    }
+    EXPECT_EQ(scale->cast_vector<float>(), scale_gn) << "the checkpoint's [N, G] scale is transposed to the kernel's [G, N]";
 }
 
-TEST(gated_residual_scale_layout, scales_and_zero_points_are_transposed_to_group_major) {
+TEST(gated_residual_lowering, scales_and_zero_points_are_transposed_to_group_major) {
     const size_t cd = C * D;
     const size_t g = cd / 32;
     const auto n_down = static_cast<size_t>(LQ);
-    auto residual = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{T, C * D});
-    auto mixed = build_gr_read_with_weights(residual, make_decompressed(ov::element::u4, LQ, cd, 32), make_decompressed(ov::element::u4, cd, LQ, 32));
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{mixed}, ov::ParameterVector{residual});
-    ov::pass::Manager manager;
-    manager.register_pass<GatedResidualReadFusion>(true);
-    manager.run_passes(model);
-    std::shared_ptr<op::GatedResidual> before;
-    for (const auto& node : model->get_ops()) {
-        if (auto gr = ov::as_type_ptr<op::GatedResidual>(node)) {
+    auto make_model = [&] {
+        auto residual = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{T, C * D});
+        auto mixed = build_gr_read_with_weights(residual, make_decompressed(ov::element::u4, LQ, cd, 32), make_decompressed(ov::element::u4, cd, LQ, 32));
+        return std::make_shared<ov::Model>(ov::OutputVector{mixed}, ov::ParameterVector{residual});
+    };
+
+    // The common operation, before the lowering: scales and zero points are [N, G].
+    auto common_model = make_model();
+    ov::pass::Manager common;
+    register_gr_read(common, true, /*lower=*/false);
+    common.run_passes(common_model);
+    std::shared_ptr<ov::op::internal::GatedResidual> before;
+    for (const auto& node : common_model->get_ops()) {
+        if (auto gr = ov::as_type_ptr<ov::op::internal::GatedResidual>(node)) {
             before = gr;
         }
     }
     ASSERT_NE(before, nullptr);
-    ASSERT_FALSE(before->get_scale_gn());
-    using Idx = op::GatedResidual::ReadInputIdx;
-    const auto scale_ng = ov::as_type_ptr<ov::op::v0::Constant>(before->get_input_node_shared_ptr(Idx::SCALE_DOWN))->cast_vector<float>();
-    const auto zp_ng = ov::as_type_ptr<ov::op::v0::Constant>(before->get_input_node_shared_ptr(Idx::ZP_DOWN))->cast_vector<int32_t>();
-    const auto scale_up_ng = ov::as_type_ptr<ov::op::v0::Constant>(before->get_input_node_shared_ptr(Idx::SCALE_UP))->cast_vector<float>();
+    const auto layout = before->get_read_layout();
+    ASSERT_TRUE(layout && layout->compressed && layout->has_zp);
+    const auto scale_ng = ov::as_type_ptr<ov::op::v0::Constant>(before->get_input_node_shared_ptr(layout->scale_down))->cast_vector<float>();
+    const auto zp_ng = ov::as_type_ptr<ov::op::v0::Constant>(before->get_input_node_shared_ptr(layout->zp_down))->cast_vector<int32_t>();
+    const auto scale_up_ng = ov::as_type_ptr<ov::op::v0::Constant>(before->get_input_node_shared_ptr(layout->scale_up))->cast_vector<float>();
 
-    ov::pass::Manager convert;
-    convert.register_pass<ConvertGatedResidualScaleLayout>();
-    convert.run_passes(model);
+    auto model = make_model();
+    ov::pass::Manager manager;
+    register_gr_read(manager, true);
+    manager.run_passes(model);
     std::shared_ptr<op::GatedResidual> gr;
     for (const auto& node : model->get_ops()) {
         if (auto found = ov::as_type_ptr<op::GatedResidual>(node)) {
@@ -867,6 +904,7 @@ TEST(gated_residual_scale_layout, scales_and_zero_points_are_transposed_to_group
         }
     }
     ASSERT_NE(gr, nullptr);
+    using Idx = op::GatedResidual::ReadInputIdx;
     EXPECT_TRUE(gr->get_scale_gn());
     EXPECT_EQ(gr->get_input_shape(Idx::SCALE_DOWN), (ov::Shape{g, n_down}));
     EXPECT_EQ(gr->get_input_shape(Idx::ZP_DOWN), (ov::Shape{g, n_down}));
@@ -885,7 +923,7 @@ TEST(gated_residual_scale_layout, scales_and_zero_points_are_transposed_to_group
 
     // a second run leaves the op alone
     ov::pass::Manager again;
-    again.register_pass<ConvertGatedResidualScaleLayout>();
+    again.register_pass<ConvertGatedResidualToGPUInternal>();
     EXPECT_FALSE(again.run_passes(model));
 }
 
@@ -1255,7 +1293,7 @@ GateFusion run_gate_fusion(const ov::Output<ov::Node>& w_down,
     GateFusion result;
     result.model = std::make_shared<ov::Model>(outputs, ov::ParameterVector{residual});
     ov::pass::Manager manager;
-    manager.register_pass<GatedResidualReadFusion>(allow_compressed);
+    register_gr_read(manager, allow_compressed);
     manager.run_passes(result.model);
     for (const auto& node : result.model->get_ops()) {
         if (auto gr = ov::as_type_ptr<op::GatedResidual>(node)) {
@@ -1335,7 +1373,8 @@ TEST(gated_residual_fusion_write_gate, write_gate_feeds_the_write_fusion) {
     auto updated = reshape_to(std::make_shared<ov::op::v1::Add>(r3, std::make_shared<ov::op::v1::Multiply>(s3, y3)), {-1, C * D});
     auto model = std::make_shared<ov::Model>(ov::OutputVector{mixed, updated}, ov::ParameterVector{residual, y});
     ov::pass::Manager manager;
-    manager.register_pass<GatedResidualFusion>(false);
+    register_gr_read(manager);
+    manager.register_pass<GatedResidualWriteFusion>();
     manager.run_passes(model);
 
     std::shared_ptr<op::GatedResidual> read;
@@ -1436,10 +1475,10 @@ TEST(gated_residual_fusion_write_gate, compressed_weights_take_a_compressed_w_in
         EXPECT_EQ(r.gr->get_input_element_type(layout->w_inject), tc.wt);
         EXPECT_EQ(r.gr->get_input_shape(layout->w_inject), (ov::Shape{c, cd}));
         EXPECT_EQ(r.gr->get_input_element_type(layout->scale_inject), ov::element::f16);
-        EXPECT_EQ(r.gr->get_input_shape(layout->scale_inject), (ov::Shape{c, cd / tc.group_k_cd}));
+        EXPECT_EQ(r.gr->get_input_shape(layout->scale_inject), (ov::Shape{cd / tc.group_k_cd, c}));
         if (tc.has_zp) {
             EXPECT_EQ(r.gr->get_input_element_type(layout->zp_inject), tc.wt);
-            EXPECT_EQ(r.gr->get_input_shape(layout->zp_inject), (ov::Shape{c, cd / tc.group_k_cd}));
+            EXPECT_EQ(r.gr->get_input_shape(layout->zp_inject), (ov::Shape{cd / tc.group_k_cd, c}));
         }
     }
 }
@@ -1513,7 +1552,7 @@ TEST(gated_residual_fusion_write_gate, repacked_weight_constants_carry_the_fused
     }
     ov::pass::Manager manager;
     manager.register_pass<ov::pass::InitNodeInfo>();
-    manager.register_pass<GatedResidualReadFusion>(true);
+    register_gr_read(manager, true);
     manager.run_passes(model);
 
     std::shared_ptr<op::GatedResidual> gr;
@@ -1559,7 +1598,7 @@ std::shared_ptr<ov::Node> build_gr_read_dynamic_branches(const std::shared_ptr<o
 size_t fused_read_count(const std::shared_ptr<ov::Node>& mixed, const std::shared_ptr<ov::op::v0::Parameter>& residual) {
     auto model = std::make_shared<ov::Model>(ov::OutputVector{mixed}, ov::ParameterVector{residual});
     ov::pass::Manager manager;
-    manager.register_pass<GatedResidualReadFusion>();
+    register_gr_read(manager);
     manager.run_passes(model);
     return count_gated_residual(model);
 }
@@ -1570,7 +1609,7 @@ TEST(gated_residual_fusion, branch_count_is_derived_from_w_down_when_the_split_w
     auto residual = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, -1, -1});
     auto model = std::make_shared<ov::Model>(ov::OutputVector{build_gr_read_dynamic_branches(residual, C * D)}, ov::ParameterVector{residual});
     ov::pass::Manager manager;
-    manager.register_pass<GatedResidualReadFusion>();
+    register_gr_read(manager);
     manager.run_passes(model);
 
     ASSERT_EQ(count_gated_residual(model), 1u);
@@ -1595,7 +1634,7 @@ TEST(gated_residual_fusion, down_scale_folded_into_w_down_reaches_the_kernel_uns
     auto mixed = build_gr_read_with_weights(residual, w_down, w_up, nullptr, true);
     auto model = std::make_shared<ov::Model>(ov::OutputVector{mixed}, ov::ParameterVector{residual});
     ov::pass::Manager manager;
-    manager.register_pass<GatedResidualReadFusion>();
+    register_gr_read(manager);
     manager.run_passes(model);
 
     ASSERT_EQ(count_gated_residual(model), 1u);
@@ -1630,7 +1669,7 @@ TEST(gated_residual_fusion, decomposed_epsilon_may_be_the_first_add_operand) {
     auto model = std::make_shared<ov::Model>(ov::OutputVector{build_gr_read_decomposed(residual, 1.0f / C, C, true, false, std::nullopt, true)},
                                              ov::ParameterVector{residual});
     ov::pass::Manager manager;
-    manager.register_pass<GatedResidualReadFusion>();
+    register_gr_read(manager);
     manager.run_passes(model);
 
     ASSERT_EQ(count_gated_residual(model), 1u);
@@ -1710,7 +1749,7 @@ TEST_F(TransformationTestsF, gated_residual_read_matches_the_reference_graph) {
     {
         auto residual = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{T, C * D});
         model = std::make_shared<ov::Model>(ov::OutputVector{build_gr_read(residual, 1.0f / C, 1.0f / C, C)}, ov::ParameterVector{residual});
-        manager.register_pass<GatedResidualReadFusion>();
+        register_gr_read(manager);
     }
     {
         auto residual = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{T, C * D});
@@ -1740,7 +1779,7 @@ TEST_F(TransformationTestsF, gated_residual_read_with_write_gate_matches_the_ref
         ov::Output<ov::Node> rbar;
         auto mixed = build_gr_read_with_weights(residual, w_down, w_up, &rbar);
         model = std::make_shared<ov::Model>(ov::OutputVector{mixed, build_write_gate(rbar, f16_inject_weights())}, ov::ParameterVector{residual});
-        manager.register_pass<GatedResidualReadFusion>();
+        register_gr_read(manager);
     }
     {
         const auto [w_down, w_up] = f16_read_weights();

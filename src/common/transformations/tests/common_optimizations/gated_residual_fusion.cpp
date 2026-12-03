@@ -138,7 +138,24 @@ struct ReadOptions {
     size_t inject_rows = C;                   // rows of W_inject; the op takes C
     element::Type scale_type = element::f32;  // the stored type of the 1/C scalars
     int64_t rms_axis = -1;                    // axis of a fused RMS; the op normalizes the last one
+    bool dynamic_width = false;               // the residual width and the branch count of the split are dynamic
 };
+
+// The split [.., C, D] and flat [.., C*D] Reshape targets. A dynamic width leaves C to be inferred (-1), as the
+// PagedAttention transformation does.
+std::vector<int64_t> read_split(const ReadOptions& opt) {
+    return keep_rows(opt.leading, {opt.dynamic_width ? int64_t{-1} : static_cast<int64_t>(C), static_cast<int64_t>(D)});
+}
+
+std::vector<int64_t> read_flat(const ReadOptions& opt) {
+    return keep_rows(opt.leading, {opt.dynamic_width ? int64_t{-1} : static_cast<int64_t>(CD)});
+}
+
+std::shared_ptr<op::v0::Parameter> read_residual(const ReadOptions& opt) {
+    const auto shape = opt.dynamic_width ? PartialShape::dynamic(opt.leading + 1)
+                                         : with_last(PartialShape::dynamic(opt.leading), CD);
+    return std::make_shared<op::v0::Parameter>(element::f32, shape);
+}
 
 // The RMS gamma of the FusedRms form: [C, D] with `gain_leading_ones` ones in front.
 Shape getGamma(const ReadOptions& opt) {
@@ -182,8 +199,8 @@ Output<Node> scaled_projection(const Output<Node>& x,
 
 // The per-branch normalized, flattened activations [.., C*D].
 Output<Node> getNormalizedFlat(const ReadOptions& opt, const Output<Node>& residual, const Output<Node>& gain) {
-    const auto split = keep_rows(opt.leading, {static_cast<int64_t>(C), static_cast<int64_t>(D)});
-    const auto flat = keep_rows(opt.leading, {static_cast<int64_t>(CD)});
+    const auto split = read_split(opt);
+    const auto flat = read_flat(opt);
     auto r3 = reshape_to(residual, split);
     switch (opt.norm) {
     case Norm::FusedRms:
@@ -240,10 +257,9 @@ std::shared_ptr<op::v0::Parameter> getGain(const ReadOptions& opt) {
 
 // Canonical READ graph of the layer, decomposed as checkpoints export it.
 std::shared_ptr<Model> getReadModel(const ReadOptions& opt) {
-    auto residual =
-        std::make_shared<op::v0::Parameter>(element::f32, with_last(PartialShape::dynamic(opt.leading), CD));
+    auto residual = read_residual(opt);
     auto gain = getGain(opt);
-    const auto split = keep_rows(opt.leading, {static_cast<int64_t>(C), static_cast<int64_t>(D)});
+    const auto split = read_split(opt);
     Output<Node> gain_value = gain;
     if (opt.gain_plus_one) {
         gain_value = std::make_shared<op::v1::Add>(gain, scalar(1.0F));
@@ -283,8 +299,7 @@ std::shared_ptr<Model> getReadModel(const ReadOptions& opt) {
 // The model the fusion must produce for the same options. With `keep_gate_branch` the op has no write-gate input and
 // the gate stays decomposed on the normalization, which the original still computes.
 std::shared_ptr<Model> getReadModelRef(const ReadOptions& opt, bool keep_gate_branch = false) {
-    auto residual =
-        std::make_shared<op::v0::Parameter>(element::f32, with_last(PartialShape::dynamic(opt.leading), CD));
+    auto residual = read_residual(opt);
     auto gain = getGain(opt);
 
     Output<Node> gain_flat = gain;
@@ -444,6 +459,16 @@ TEST_P(GatedResidualFusionReadTests, Fused) {
 INSTANTIATE_TEST_SUITE_P(GatedResidualFusion,
                          GatedResidualFusionReadTests,
                          ::testing::Values(ReadCase{"DecomposedNorm", [](ReadOptions&) {}},
+                                           // The residual width and C of the split are dynamic: C = CD / D comes from W_down.
+                                           ReadCase{"DynamicWidth",
+                                                    [](ReadOptions& o) {
+                                                        o.dynamic_width = true;
+                                                    }},
+                                           ReadCase{"DynamicWidthFusedRms",
+                                                    [](ReadOptions& o) {
+                                                        o.dynamic_width = true;
+                                                        o.norm = Norm::FusedRms;
+                                                    }},
                                            ReadCase{"FusedRms",
                                                     [](ReadOptions& o) {
                                                         o.norm = Norm::FusedRms;

@@ -1521,7 +1521,7 @@ TEST_P(gated_residual_decomposed_read_test, fuses_and_matches_reference) {
 INSTANTIATE_TEST_SUITE_P(smoke, gated_residual_decomposed_read_test, ::testing::Combine(::testing::Bool(), ::testing::Bool()));
 
 // End to end check of the compressed scale / zero point layout: a GatedResidual READ op carrying the operation layout ([N, G] scales /
-// zero points, scale_gn = false) is compiled through the normal plugin pipeline, where ConvertGatedResidualScaleLayout turns them into
+// zero points, scale_gn = false) is compiled through the normal plugin pipeline, where ConvertGatedResidualToGPUInternal turns them into
 // the [G, N] the kernels read. The result must match the FP32 reference computed from the dequantized weights. The op is built
 // directly so the conversion is checked on its own; gated_residual_decomposed_quant_test below covers fusion + conversion.
 struct gr_e2e_quant_case {
@@ -1717,7 +1717,7 @@ INSTANTIATE_TEST_SUITE_P(smoke,
 // Full pipeline on a compressed decomposed READ in the form the model exporter produces: rank-3 activations [B, T, C*D], each weight
 // decompressed by Convert -> (Subtract zp) -> Multiply(scale [N, G, 1]) -> Reshape [N, K] (no Reshape for G = 1), and the 1/C of
 // the down / inject projections as Divide(Const [1, 1, 1]) after the MatMul. The graph must fuse into one gated_residual that keeps
-// the weights compressed (W_inject too with the write gate), ConvertGatedResidualScaleLayout must turn the [N, G] scales / zero
+// the weights compressed (W_inject too with the write gate), ConvertGatedResidualToGPUInternal must turn the [N, G] scales / zero
 // points into [G, N], and the outputs must match the FP32 reference of the dequantized weights.
 // Rank-2 activations are not covered: there MatMulMultiplyFusion folds the [1, 1] 1/C into W_down and the GPU pipeline then moves it
 // below the decompression Reshape, which the fusion does not look through.

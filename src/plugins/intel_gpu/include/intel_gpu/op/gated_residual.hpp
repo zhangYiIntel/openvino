@@ -53,7 +53,7 @@ public:
 
         // Compressed weights (W_DOWN / W_UP are i4, u4, i8 or u8). scale/zp are [N, G] as in the operation specification, or
         // [G, N] (N contiguous) when the op's `scale_gn` flag is set. The kernels read [G, N]: one sub-group block read gives
-        // every lane the scale of its own output channel; ConvertGatedResidualScaleLayout converts the former into the latter.
+        // every lane the scale of its own output channel; ConvertGatedResidualToGPUInternal converts the former into the latter.
         static constexpr size_t SCALE_DOWN = 4;  ///< f16 [L, G_d] ([G_d, L] with scale_gn)
         static constexpr size_t SCALE_UP = 5;    ///< f16 [C*D, G_u] ([G_u, C*D] with scale_gn)
         static constexpr size_t ZP_DOWN = 6;     ///< same type as the weights (4-bit packed), shape of SCALE_DOWN, only with zero points

@@ -258,11 +258,11 @@ ReadPattern make_read_pattern(NormForm form) {
     auto mix_scale = optional<ov::op::v0::Convert>(p.mix_scale_const);
 
     // Static dimensions are named: equal names are equal sizes. The residual is [..., CD] and splits into [..., C, D];
-    // W_down is [L, CD] and W_up [CD, L]; the gain is the expanded [CD] or the split [C, D]
-    p.residual = any_input(shape_matches("[..., CD]") && rank_more_than(1) && is_real_type);
-    p.residual_3d =
-        wrap_type<ov::op::v1::Reshape>({p.residual, any_input()},
-                                       shape_matches("[..., C, D]") && last_dims_static(2) && adds_dimension);
+    // W_down is [L, CD] and W_up [CD, L]; the gain is the expanded [CD] or the split [C, D].
+    // The residual width and C of the split may be dynamic (PagedAttention leaves the first residual without a static width).
+    p.residual = any_input(rank_more_than(1) && is_real_type);
+    p.residual_3d = wrap_type<ov::op::v1::Reshape>({p.residual, any_input()},
+                                                   shape_matches("[..., ?, D]") && last_dims_static(1) && adds_dimension);
     p.w_down_inner = any_input(shape_matches("[L, CD]") && has_static_shape());
     // The 1/C scale may be folded into W_down.
     p.w_down_folded = wrap_type<ov::op::v1::Multiply>({p.w_down_inner, folded_scale});
@@ -362,11 +362,18 @@ bool fuse_read(ov::pass::pattern::Matcher& m,
 
     const auto& split_ps = pm.at(p.residual_3d).get_partial_shape();
     const auto& w_down_ps = pm.at(p.w_down_inner).get_partial_shape();
-    const auto C = static_cast<size_t>(split_ps[split_ps.size() - 2].get_length());
     const auto D = static_cast<size_t>(split_ps[split_ps.size() - 1].get_length());
+    const auto CD = static_cast<size_t>(w_down_ps[1].get_length());
     const auto L = static_cast<size_t>(w_down_ps[0].get_length());
-    // CD is C * D: the split must not regroup the elements. The pattern cannot relate a name to a product.
-    if (static_cast<size_t>(w_down_ps[1].get_length()) != C * D) {
+    // A name cannot be related to a product in the pattern: C is derived and checked against the dynamic-capable dimensions.
+    if (D == 0 || CD % D != 0) {
+        return false;
+    }
+    const size_t C = CD / D;
+    const auto& split_c = split_ps[split_ps.size() - 2];
+    const auto& residual_ps = residual_out.get_partial_shape();
+    if ((split_c.is_static() && split_c.get_length() != static_cast<int64_t>(C)) ||
+        !residual_ps[residual_ps.size() - 1].compatible(static_cast<int64_t>(CD))) {
         return false;
     }
 

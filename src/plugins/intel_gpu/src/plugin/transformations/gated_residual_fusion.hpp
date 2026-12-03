@@ -4,36 +4,35 @@
 
 #pragma once
 
+#include <memory>
+
+#include "openvino/core/node.hpp"
+#include "openvino/op/gated_residual.hpp"
 #include "openvino/pass/graph_rewrite.hpp"
 #include "openvino/pass/matcher_pass.hpp"
 
 namespace ov::intel_gpu {
 
-/// @brief Recognizes the Gated Residual READ / MIX pattern and replaces
-/// it with ov::intel_gpu::op::GatedResidual.
+/// @brief Whether the GPU kernels run a READ with floating-point weights (the form ov::pass::GatedResidualReadFusion
+/// produces): f16 everywhere, the supported branch count and geometry.
+/// @param systolic the device runs the dpas READ kernels, which lifts the geometry limits of the scalar kernel.
+bool is_gated_residual_read_supported(const std::shared_ptr<const ov::Node>& node, bool systolic);
+
+/// @brief Whether the GPU kernels run a READ with compressed weights (the form ov::pass::ConvertGatedResidualToCompressed
+/// produces): f16 per-group scales, the supported group sizes and matrix shapes.
+bool is_gated_residual_compressed_read_supported(const std::shared_ptr<const ov::op::internal::GatedResidual>& gr);
+
+/// @brief Lowers the common ov::op::internal::GatedResidual (READ, WRITE) to ov::intel_gpu::op::GatedResidual.
 ///
-/// Canonical sub-graph (all activations are token-major [T, C*D]):
-///   r3    = Reshape(R,   [T, C, D])
-///   n3    = RMS(r3, gamma, eps)                 // branch-wise grouped RMSNorm, width D
-///   rbar  = Reshape(n3,  [T, C*D])
-///   low   = MatMul(rbar, W_down, transpose_b)   // W_down: [L, C*D]
-///   act   = Swish(low * 1/C)
-///   up    = MatMul(act,  W_up,   transpose_b)   // W_up:   [C*D, L]
-///   wm    = Sigmoid(up) * rbar
-///   mixed = ReduceSum(Reshape(wm, [T, C, D]), axis=1) * 1/C
-///
-/// The pass refuses to fuse (and leaves the generic graph untouched) unless it can prove:
-///   * C is static and equal to 4 (first supported branch count);
-///   * the grouped-norm width is exactly D, i.e. the norm is per branch, not over C*D;
-///   * the reduce axis is the branch axis;
-///   * both 1/C scalings are present;
-///   * no other consumer would observe a semantic change.
-class GatedResidualReadFusion : public ov::pass::MatcherPass {
+/// The READ fusion is device-agnostic (ov::pass::GatedResidualReadFusion): the GPU limits (f16, branch count, geometry,
+/// compressed forms) are applied by the callbacks the GPU pipeline sets on it and on
+/// ov::pass::ConvertGatedResidualToCompressed, so every operation reaching this pass has an implementation.
+/// The scales / zero points of compressed weights are [N, G] in the common operation; this pass transposes them to the
+/// [G, N] layout the kernels read and sets `scale_gn` on the GPU operation.
+class ConvertGatedResidualToGPUInternal : public ov::pass::MatcherPass {
 public:
-    OPENVINO_MATCHER_PASS_RTTI("GatedResidualReadFusion");
-    /// @param systolic the device runs the dpas READ kernels: lifts the geometry limits of the scalar kernel. Compressed
-    ///        decompression subgraphs of W_down / W_up / W_inject are fused into the compressed forms on either kernel.
-    explicit GatedResidualReadFusion(bool systolic = false);
+    OPENVINO_MATCHER_PASS_RTTI("ConvertGatedResidualToGPUInternal");
+    ConvertGatedResidualToGPUInternal();
 };
 
 /// @brief Recognizes the Gated Residual WRITE / COMBINE pattern.
@@ -44,21 +43,11 @@ public:
 ///   R'   = Reshape(Reshape(R, [T,C,D]) + Reshape(S,[T,C,1]) * Reshape(Y,[T,1,D]), [T, C*D])
 ///
 /// The gate `S` is consumed as an opaque [*, C] input; the `2 * Sigmoid(...)` that produces
-/// it stays outside the fused op.
+/// it stays outside the fused op (unless the common READ fusion folded it into the READ op).
 class GatedResidualWriteFusion : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("GatedResidualWriteFusion");
     GatedResidualWriteFusion();
-};
-
-/// @brief Convenience container running both Gated Residual pattern transformations.
-class GatedResidualFusion : public ov::pass::GraphRewrite {
-public:
-    OPENVINO_GRAPH_REWRITE_RTTI("GatedResidualFusion");
-    explicit GatedResidualFusion(bool systolic = false) {
-        add_matcher<GatedResidualReadFusion>(systolic);
-        add_matcher<GatedResidualWriteFusion>();
-    }
 };
 
 }  // namespace ov::intel_gpu
