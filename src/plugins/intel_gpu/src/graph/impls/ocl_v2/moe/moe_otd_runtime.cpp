@@ -9,13 +9,23 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <mutex>
 
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#ifdef __linux__
+#    include <fcntl.h>
+#    include <unistd.h>
+#    include <cerrno>
+#endif
 #include "openvino/core/parallel.hpp"
 
 namespace ov::intel_gpu::ocl::moe_otd {
+
+namespace {
+std::atomic<uint64_t> g_direct_ok{0}, g_direct_bounce{0}, g_direct_fail{0};
+}  // namespace
 
 void OtdPerfCounters::dump() const {
     const auto hits = gpu_hits.load(std::memory_order_relaxed);
@@ -30,6 +40,8 @@ void OtdPerfCounters::dump() const {
                    << ", batched_fallbacks=" << batched_fallbacks.load(std::memory_order_relaxed)
                    << ", grouped_fallbacks=" << grouped_fallbacks.load(std::memory_order_relaxed)
                    << ", created_onednn_kernels=" << created_onednn_kernels.load(std::memory_order_relaxed) << std::endl;
+    std::fprintf(stderr, "[OTD_READ] direct_ok=%llu direct_bounce=%llu direct_fail=%llu\n", static_cast<unsigned long long>(g_direct_ok.load()),
+                 static_cast<unsigned long long>(g_direct_bounce.load()), static_cast<unsigned long long>(g_direct_fail.load()));
 }
 
 OtdPerfCounters* get_perf_counters() {
@@ -99,6 +111,93 @@ void perf_log_infer_end() {
     }
     prev = cur;
     prev_time = now;
+}
+
+namespace {
+int get_read_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("MOE_OTD_READ_MODE");
+        return v ? std::atoi(v) : 0;
+    }();
+    return mode;
+}
+}  // namespace
+
+int ParallelWeightReader::open_direct() {
+#ifdef __linux__
+    std::lock_guard<std::mutex> lock(_direct_mutex);
+    if (!_direct_tried) {
+        _direct_tried = true;
+        _direct_fd = ::open(_weights_path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+        if (_direct_fd < 0) {
+            std::fprintf(stderr, "[OTD_READ] O_DIRECT open failed: errno=%d (%s)\n", errno, std::strerror(errno));
+        }
+    }
+#endif
+    return _direct_fd;
+}
+
+void ParallelWeightReader::read(char* dst, size_t size, size_t file_offset) {
+    ensure_open();
+#ifdef __linux__
+    const int mode = get_read_mode();
+    if (mode == 2) {
+        const int fd = open_direct();
+        if (fd >= 0) {
+            constexpr size_t A = 4096;
+            auto pread_at_least = [&](char* buf, size_t need, size_t capacity, size_t off) {
+                size_t done = 0;
+                while (done < need) {
+                    const ssize_t n = ::pread(fd, buf + done, capacity - done, static_cast<off_t>(off + done));
+                    if (n <= 0) {
+                        return false;
+                    }
+                    done += static_cast<size_t>(n);
+                }
+                return true;
+            };
+            if (reinterpret_cast<uintptr_t>(dst) % A == 0 && file_offset % A == 0 && size % A == 0) {
+                if (pread_at_least(dst, size, size, file_offset)) {
+                    g_direct_ok.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+            } else {
+                const size_t a0 = file_offset & ~(A - 1);
+                const size_t a1 = (file_offset + size + A - 1) & ~(A - 1);
+                void* bounce = nullptr;
+                if (posix_memalign(&bounce, A, a1 - a0) == 0) {
+                    const bool ok = pread_at_least(static_cast<char*>(bounce), file_offset + size - a0, a1 - a0, a0);
+                    if (ok) {
+                        std::memcpy(dst, static_cast<char*>(bounce) + (file_offset - a0), size);
+                    }
+                    std::free(bounce);
+                    if (ok) {
+                        g_direct_bounce.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            }
+            if (g_direct_fail.fetch_add(1, std::memory_order_relaxed) == 0) {
+                std::fprintf(stderr, "[OTD_READ] O_DIRECT read failed (errno=%d %s), falling back to buffered; dst%%4096=%zu off%%4096=%zu size%%4096=%zu\n",
+                             errno,
+                             std::strerror(errno),
+                             static_cast<size_t>(reinterpret_cast<uintptr_t>(dst) % A),
+                             file_offset % A,
+                             size % A);
+            }
+        }
+    }
+#endif
+#ifdef _WIN32
+    ov::FileHandle handle = ov::util::open_file_for_read(_weights_path);
+    const bool ok = ov::util::positional_read(handle, dst, size, file_offset);
+    ov::util::close_file_handle(handle);
+#else
+    const bool ok = ov::util::positional_read(_shared_handle, dst, size, file_offset);
+#endif
+    if (!ok) {
+        OPENVINO_THROW("Failed to read enough bytes from OTD weight file");
+    }
 }
 
 void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weight_reader, const std::vector<SlicedTensor>& tensors, size_t index, size_t slot) {

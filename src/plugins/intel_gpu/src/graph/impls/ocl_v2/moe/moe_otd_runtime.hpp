@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -63,12 +64,9 @@ public:
         return _file_size;
     }
 
-    void read(char* dst, size_t size, size_t file_offset) {
-        ensure_open();
-        if (!ov::util::positional_read(_shared_handle, dst, size, file_offset)) {
-            OPENVINO_THROW("Failed to read enough bytes from OTD weight file");
-        }
-    }
+    /// Thread-safe: may be called concurrently (positional reads; on Windows every call uses its own handle).
+    /// MOE_OTD_READ_MODE=2 reads with O_DIRECT (Linux, off by default; unaligned slices go through an aligned bounce buffer, failures fall back to buffered).
+    void read(char* dst, size_t size, size_t file_offset);
 
 private:
     void ensure_open() {
@@ -82,6 +80,10 @@ private:
 
     std::filesystem::path _weights_path;
     ov::FileHandle _shared_handle{};
+    int _direct_fd = -1;
+    bool _direct_tried = false;
+    std::mutex _direct_mutex;
+    int open_direct();
     size_t _file_size = 0;
     bool _opened = false;
 };
