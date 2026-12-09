@@ -69,6 +69,10 @@
 #    include <thread>
 #endif
 
+namespace ov::intel_gpu::ocl::moe_otd {
+void perf_log_infer_end();
+}  // namespace ov::intel_gpu::ocl::moe_otd
+
 namespace cldnn {
 namespace {
 
@@ -1444,6 +1448,8 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
     for (auto& inst : _exec_order) {
         inst->reset_flags();
     }
+
+    ov::intel_gpu::ocl::moe_otd::perf_log_infer_end();
 }
 
 void network::invalidate_recording() {

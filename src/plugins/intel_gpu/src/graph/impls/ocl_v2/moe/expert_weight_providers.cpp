@@ -79,7 +79,7 @@ void OffloadExpertWeightProvider::reset_cache_if_slots_changed(const RoutedWeigh
     }
 }
 
-void OffloadExpertWeightProvider::load(uint32_t expert, size_t slot, const RoutedWeightViews& inputs, const RoutedWeightViews& slots, cldnn::stream& stream) {
+std::vector<moe_otd::SlicedTensor> OffloadExpertWeightProvider::make_sliced_tensors(const RoutedWeightViews& inputs, const RoutedWeightViews& slots) const {
     OPENVINO_ASSERT(_weight_bin_offsets.size() == cldnn::moe_3gemm_fused_compressed::serialized_weight_offset_count, "Unexpected number of MOE weight offsets");
     const size_t num_expert = _config.num_expert;
     // The weights are streamed as stored in the weights file, the scales and zero points are copied as converted by the pipeline
@@ -94,7 +94,22 @@ void OffloadExpertWeightProvider::load(uint32_t expert, size_t slot, const Route
             }
         }
     }
-    moe_otd::fill_weights_memory(stream, _weight_reader, tensors, expert, slot);
+    return tensors;
+}
+
+void OffloadExpertWeightProvider::load(uint32_t expert, size_t slot, const RoutedWeightViews& inputs, const RoutedWeightViews& slots, cldnn::stream& stream) {
+    load_batch({{expert, slot}}, inputs, slots, stream);
+}
+
+void OffloadExpertWeightProvider::load_batch(const std::vector<std::pair<size_t, size_t>>& expert_and_slot,
+                                             const RoutedWeightViews& inputs,
+                                             const RoutedWeightViews& slots,
+                                             cldnn::stream& stream) {
+    if (expert_and_slot.empty()) {
+        return;
+    }
+    const auto tensors = make_sliced_tensors(inputs, slots);
+    moe_otd::fill_weights_memory_batch(stream, _weight_reader, tensors, expert_and_slot);
 }
 
 std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultaneous(const std::vector<uint32_t>& experts,
@@ -110,6 +125,16 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
     std::vector<size_t> slots(experts.size());
     auto* perf = moe_otd::get_perf_counters();
 
+    // The misses of this call are loaded together, so that their file reads overlap
+    std::vector<std::pair<size_t, size_t>> pending;
+    auto flush_pending = [&]() {
+        load_batch(pending, inputs, slot_buffers, stream);
+        for (const auto& expert_and_slot : pending) {
+            _cache->set_filled(expert_and_slot.second);
+        }
+        pending.clear();
+    };
+
     for (size_t i = 0; i < experts.size(); i++) {
         const uint32_t expert = experts[i];
         auto it = expert_to_slot.find(expert);
@@ -120,6 +145,7 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
 
         // Check if we would exceed capacity
         if (expert_to_slot.size() >= _capacity) {
+            flush_pending();
             return std::nullopt;
         }
 
@@ -134,14 +160,14 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
             if (perf) {
                 perf->gpu_misses.fetch_add(1, std::memory_order_relaxed);
             }
-            load(expert, slot, inputs, slot_buffers, stream);
-            _cache->set_filled(slot);
+            pending.emplace_back(expert, slot);
         }
 
         expert_to_slot.emplace(expert, slot);
         slots[i] = slot;
     }
 
+    flush_pending();
     return slots;
 }
 

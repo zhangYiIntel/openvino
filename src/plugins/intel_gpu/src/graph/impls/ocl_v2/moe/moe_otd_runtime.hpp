@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
@@ -35,6 +36,10 @@ struct OtdPerfCounters {
 };
 
 OtdPerfCounters* get_perf_counters();
+
+// With MOE_OTD_PERF_LOG=2, prints the counters accumulated since the previous call (one line per infer that did expert lookups).
+// Called once at the end of every network execution; a no-op unless the level is >= 2.
+void perf_log_infer_end();
 
 class ParallelWeightReader {
 public:
@@ -93,5 +98,13 @@ struct SlicedTensor {
 /// Slices are read from the weights file as stored, or copied on the device from `source`. The file reads are complete on return;
 /// the device copies are not waited for on an in-order queue, where the kernels that read the slots are enqueued after them.
 void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weight_reader, const std::vector<SlicedTensor>& tensors, size_t index, size_t slot);
+
+/// Same as fill_weights_memory for several (slice index, slot) pairs at once. All the file reads of the batch are issued concurrently
+/// (the weights file is read with positional reads, so they are independent), then the device copies are enqueued in order on the calling thread.
+/// The result is identical to calling fill_weights_memory for each pair in sequence.
+void fill_weights_memory_batch(cldnn::stream& exec_stream,
+                               ParallelWeightReader& weight_reader,
+                               const std::vector<SlicedTensor>& tensors,
+                               const std::vector<std::pair<size_t, size_t>>& index_and_slot);
 
 }  // namespace ov::intel_gpu::ocl::moe_otd
