@@ -42,6 +42,12 @@ OtdPerfCounters* get_perf_counters();
 // Called once at the end of every network execution; a no-op unless the level is >= 2.
 void perf_log_infer_end();
 
+/// With MOE_OTD_TRACE_FILE=<path>, appends one line per expert lookup call: `<exec> <provider> <S|A> <expert>:<miss> ...` where `exec` is the
+/// number of network executions finished so far, `S` is a simultaneous acquisition (experts de-duplicated, in first-seen order) and `A` a single one.
+/// For offline analysis of the expert access pattern; a no-op when the variable is not set.
+void trace_expert_lookup(const void* provider, bool simultaneous, const std::vector<std::pair<uint32_t, bool>>& experts_and_miss);
+bool expert_trace_enabled();
+
 class ParallelWeightReader {
 public:
     explicit ParallelWeightReader(const std::filesystem::path& weights_path) : _weights_path(weights_path) {}

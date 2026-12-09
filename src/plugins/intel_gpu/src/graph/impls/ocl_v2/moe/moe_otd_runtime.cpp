@@ -25,7 +25,35 @@ namespace ov::intel_gpu::ocl::moe_otd {
 
 namespace {
 std::atomic<uint64_t> g_direct_ok{0}, g_direct_bounce{0}, g_direct_fail{0};
+std::atomic<uint64_t> g_exec_count{0};
+
+std::FILE* get_trace_file() {
+    static std::FILE* file = [] {
+        const char* path = std::getenv("MOE_OTD_TRACE_FILE");
+        return path && *path ? std::fopen(path, "w") : nullptr;
+    }();
+    return file;
+}
+std::mutex g_trace_mutex;
 }  // namespace
+
+bool expert_trace_enabled() {
+    return get_trace_file() != nullptr;
+}
+
+void trace_expert_lookup(const void* provider, bool simultaneous, const std::vector<std::pair<uint32_t, bool>>& experts_and_miss) {
+    std::FILE* file = get_trace_file();
+    if (!file) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_trace_mutex);
+    std::fprintf(file, "%llu %llx %c", static_cast<unsigned long long>(g_exec_count.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(provider)), simultaneous ? 'S' : 'A');
+    for (const auto& [expert, miss] : experts_and_miss) {
+        std::fprintf(file, " %u:%d", expert, miss ? 1 : 0);
+    }
+    std::fputc('\n', file);
+}
 
 void OtdPerfCounters::dump() const {
     const auto hits = gpu_hits.load(std::memory_order_relaxed);
@@ -62,6 +90,15 @@ OtdPerfCounters* get_perf_counters() {
 }
 
 void perf_log_infer_end() {
+    struct CountExecution {
+        ~CountExecution() {
+            g_exec_count.fetch_add(1, std::memory_order_relaxed);
+            if (auto* file = get_trace_file()) {
+                std::lock_guard<std::mutex> lock(g_trace_mutex);
+                std::fflush(file);
+            }
+        }
+    } count_execution;
     static const int level = [] {
         const char* v = std::getenv("MOE_OTD_PERF_LOG");
         return v ? std::atoi(v) : 0;

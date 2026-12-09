@@ -125,6 +125,9 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
     std::vector<size_t> slots(experts.size());
     auto* perf = moe_otd::get_perf_counters();
 
+    // The lookups of this call, for MOE_OTD_TRACE_FILE
+    std::vector<std::pair<uint32_t, bool>> traced;
+    const bool tracing = moe_otd::expert_trace_enabled();
     // The misses of this call are loaded together, so that their file reads overlap
     std::vector<std::pair<size_t, size_t>> pending;
     auto flush_pending = [&]() {
@@ -146,12 +149,18 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
         // Check if we would exceed capacity
         if (expert_to_slot.size() >= _capacity) {
             flush_pending();
+            if (tracing) {
+                moe_otd::trace_expert_lookup(this, true, traced);
+            }
             return std::nullopt;
         }
 
         const auto item = _cache->get_lru_item(expert);
         const auto slot = item.first;
 
+        if (tracing) {
+            traced.emplace_back(expert, !item.second);
+        }
         if (item.second) {
             if (perf) {
                 perf->gpu_hits.fetch_add(1, std::memory_order_relaxed);
@@ -168,6 +177,9 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
     }
 
     flush_pending();
+    if (tracing) {
+        moe_otd::trace_expert_lookup(this, true, traced);
+    }
     return slots;
 }
 
@@ -177,6 +189,9 @@ size_t OffloadExpertWeightProvider::acquire_one(uint32_t expert, const RoutedWei
 
     const auto item = _cache->get_lru_item(expert);
     const auto slot = item.first;
+    if (moe_otd::expert_trace_enabled()) {
+        moe_otd::trace_expert_lookup(this, false, {{expert, !item.second}});
+    }
 
     if (item.second) {
         if (perf) {
