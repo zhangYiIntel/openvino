@@ -70,9 +70,33 @@ public:
     ~NetworkDebugHelper();
 
 private:
-    void dump_memory_pool(std::string dump_path, int64_t curr_iter) const;
+    // Memory usage of the engine (shared by all networks) and of this network at a point in time, in bytes.
+    // The "ETC" values are what the engine tracks but this network does not account for itself (other networks,
+    // remote tensors such as KV cache, non-pooled internal buffers, ...).
+    struct MemSnapshot {
+        int64_t host_total = 0;
+        int64_t device_total = 0;
+        int64_t cl_mem_total = 0;
+        int64_t pool_host = 0;
+        int64_t pool_device = 0;
+        int64_t const_host = 0;
+        int64_t const_device = 0;
+        int64_t const_device_logical = 0;
+        int64_t var_host = 0;
+        int64_t var_device = 0;
+        int64_t etc_host() const {
+            return host_total - pool_host - const_host - var_host;
+        }
+        int64_t etc_device() const {
+            return device_total - pool_device - const_device - var_device;
+        }
+    };
+    MemSnapshot collect_memory_snapshot() const;
+    void dump_memory_pool(std::string dump_path, int64_t curr_iter, bool is_end) const;
     network& m_network;
     const int64_t m_iter;
+    MemSnapshot m_start_snapshot;
+    bool m_has_start_snapshot = false;
 };
 
 #define NETWORK_DEBUG(net) NetworkDebugHelper __network_debug_helper(net)
