@@ -5,6 +5,7 @@
 #include "expert_weight_providers.hpp"
 
 #include <algorithm>
+#include <chrono>
 
 #include <unordered_map>
 #include <utility>
@@ -121,6 +122,23 @@ void OffloadExpertWeightProvider::load_batch(const std::vector<std::pair<size_t,
         return;
     }
     const auto tensors = make_sliced_tensors(inputs, slots);
+    // Accounts the wall time and the bytes of this call, whichever path loads
+    struct LoadTimer {
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        uint64_t bytes;
+        ~LoadTimer() {
+            if (auto* perf = moe_otd::get_perf_counters()) {
+                perf->load_wall_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                                             std::memory_order_relaxed);
+                perf->load_bytes.fetch_add(bytes, std::memory_order_relaxed);
+            }
+        }
+    } load_timer{std::chrono::steady_clock::now(), 0};
+    for (const auto& tensor : tensors) {
+        if (!tensor.source) {
+            load_timer.bytes += tensor.slice_size * expert_and_slot.size();
+        }
+    }
     if (auto* pack = moe_otd::PackFile::get(); pack && tensors.size() == moe_otd::PackLayer::kPieces && is_scale_streamed(0) && is_scale_streamed(1) &&
                                               is_scale_streamed(2) && std::none_of(tensors.begin(), tensors.end(), [](const auto& t) { return t.source != nullptr; })) {
         if (!_pack_checked) {

@@ -111,7 +111,7 @@ void perf_log_infer_end() {
         return;
     }
     struct Snapshot {
-        uint64_t hits = 0, misses = 0, loads = 0, disk_ns = 0, copy_ns = 0, grouped_fb = 0, batched_fb = 0;
+        uint64_t hits = 0, misses = 0, loads = 0, disk_ns = 0, copy_ns = 0, grouped_fb = 0, batched_fb = 0, load_wall_ns = 0, load_bytes = 0;
     };
     static Snapshot prev;
     static uint64_t infer_idx = 0;
@@ -122,6 +122,8 @@ void perf_log_infer_end() {
     cur.loads = perf->tensor_load_count.load(std::memory_order_relaxed);
     cur.disk_ns = perf->disk_io_ns.load(std::memory_order_relaxed);
     cur.copy_ns = perf->gpu_copy_ns.load(std::memory_order_relaxed);
+    cur.load_wall_ns = perf->load_wall_ns.load(std::memory_order_relaxed);
+    cur.load_bytes = perf->load_bytes.load(std::memory_order_relaxed);
     cur.grouped_fb = perf->grouped_fallbacks.load(std::memory_order_relaxed);
     cur.batched_fb = perf->batched_fallbacks.load(std::memory_order_relaxed);
     const uint64_t lookups = (cur.hits - prev.hits) + (cur.misses - prev.misses);
@@ -132,7 +134,7 @@ void perf_log_infer_end() {
         const double wall_ms = std::chrono::duration<double, std::milli>(now - prev_time).count();
         std::fprintf(stderr,
                      "[OTD_INFER] idx=%llu lookups=%llu hits=%llu misses=%llu hit_rate=%.1f%% tensor_loads=%llu disk_io_ms=%.1f gpu_copy_ms=%.1f "
-                     "grouped_fb=%llu batched_fb=%llu since_prev_infer_ms=%.1f\n",
+                     "load_wall_ms=%.1f load_mb=%.1f grouped_fb=%llu batched_fb=%llu since_prev_infer_ms=%.1f\n",
                      static_cast<unsigned long long>(infer_idx),
                      static_cast<unsigned long long>(lookups),
                      static_cast<unsigned long long>(h),
@@ -141,6 +143,8 @@ void perf_log_infer_end() {
                      static_cast<unsigned long long>(cur.loads - prev.loads),
                      static_cast<double>(cur.disk_ns - prev.disk_ns) / 1e6,
                      static_cast<double>(cur.copy_ns - prev.copy_ns) / 1e6,
+                     static_cast<double>(cur.load_wall_ns - prev.load_wall_ns) / 1e6,
+                     static_cast<double>(cur.load_bytes - prev.load_bytes) / 1048576.0,
                      static_cast<unsigned long long>(cur.grouped_fb - prev.grouped_fb),
                      static_cast<unsigned long long>(cur.batched_fb - prev.batched_fb),
                      wall_ms);

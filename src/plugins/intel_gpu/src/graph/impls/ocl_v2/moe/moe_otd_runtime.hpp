@@ -28,6 +28,8 @@ struct OtdPerfCounters {
     std::atomic<uint64_t> gpu_misses{0};
     std::atomic<uint64_t> disk_io_ns{0};
     std::atomic<uint64_t> gpu_copy_ns{0};
+    std::atomic<uint64_t> load_wall_ns{0};  // wall time of the expert loads of the calling thread (all the reads of a layer overlap)
+    std::atomic<uint64_t> load_bytes{0};
     std::atomic<uint64_t> tensor_load_count{0};
     std::atomic<uint64_t> batched_fallbacks{0};
     std::atomic<uint64_t> grouped_fallbacks{0};
