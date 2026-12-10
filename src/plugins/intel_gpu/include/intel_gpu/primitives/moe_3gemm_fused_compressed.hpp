@@ -4,6 +4,7 @@
 
 #pragma once
 #include <filesystem>
+#include <limits>
 #include <vector>
 #include <string>
 
@@ -62,8 +63,10 @@ struct moe_otd_descriptor {
 struct moe_3gemm_fused_compressed : public primitive_base<moe_3gemm_fused_compressed> {
     CLDNN_DECLARE_PRIMITIVE(moe_3gemm_fused_compressed)
 
-    // Only the gate/up/down weights are streamed from the weights file: scales and zero points stay resident
-    static constexpr size_t serialized_weight_offset_count = 3;
+    // File offsets of the gate/up/down weights, then of the gate/up/down scales. A scale that is not streamed from the weights file
+    // (it is shared by all the experts or is not an unmodified view of the file) has no_weight_file_offset. Zero points are never streamed.
+    static constexpr size_t serialized_weight_offset_count = 6;
+    static constexpr size_t no_weight_file_offset = std::numeric_limits<size_t>::max();
 
     enum class input_index : size_t {
         hidden_states = 0,

@@ -97,6 +97,11 @@ bool is_routed_weight_input(size_t index) {
     return std::find(routed_weight_inputs.begin(), routed_weight_inputs.end(), index) != routed_weight_inputs.end();
 }
 
+bool is_routed_scale_input(size_t index) {
+    return index == static_cast<size_t>(moe_input_index::scale_0) || index == static_cast<size_t>(moe_input_index::scale_1) ||
+           index == static_cast<size_t>(moe_input_index::scale_2);
+}
+
 bool is_routed_param_input(size_t index) {
     return std::find(routed_param_inputs.begin(), routed_param_inputs.end(), index) != routed_param_inputs.end();
 }
@@ -174,13 +179,38 @@ bool is_moe_otd_eligible(const ov::Node* node, std::string* reason) {
     return true;
 }
 
+bool is_moe_scale_streamed(const ov::Node* node, size_t input_index) {
+    static const bool enabled = [] {
+        // Opt-in: it saves ~4 GB of resident scales, which pays off when the freed memory buys more expert slots (a lower OFFLOAD_RATIO)
+        const char* v = std::getenv("MOE_OTD_STREAM_SCALES");
+        return v && std::atoi(v) != 0;
+    }();
+    const auto* moe = ov::as_type<const ov::op::internal::MOECompressed>(node);
+    if (!enabled || !moe || !is_routed_scale_input(input_index) || !is_moe_otd_eligible(moe)) {
+        return false;
+    }
+    const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(moe->get_input_node_shared_ptr(input_index));
+    if (!constant) {
+        return false;
+    }
+    const auto num_expert = static_cast<size_t>(moe->get_config().num_expert);
+    const auto& shape = constant->get_shape();
+    return ov::shape_size(shape) > 1 && is_weights_file_view(*constant, num_expert) && constant->get_output_target_inputs(0).size() == 1;
+}
+
+bool is_moe_streamed_scale_constant(const std::shared_ptr<ov::op::v0::Constant>& op) {
+    const auto consumers = op->get_output_target_inputs(0);
+    return consumers.size() == 1 && is_moe_scale_streamed(consumers.begin()->get_node(), consumers.begin()->get_index());
+}
+
 bool is_moe_constant_offloadable(const std::shared_ptr<ov::op::v0::Constant>& op) {
     if (get_moe_constant_role(op) != MoEConstantRole::OffloadableRoutedExpert) {
         return false;
     }
     const auto consumers = op->get_output_target_inputs(0);
     return std::all_of(consumers.begin(), consumers.end(), [](const ov::Input<ov::Node>& consumer) {
-        return is_routed_weight_input(consumer.get_index()) && is_moe_otd_eligible(consumer.get_node());
+        return (is_routed_weight_input(consumer.get_index()) && is_moe_otd_eligible(consumer.get_node())) ||
+               is_moe_scale_streamed(consumer.get_node(), consumer.get_index());
     });
 }
 
@@ -208,7 +238,7 @@ uint64_t get_routed_param_slot_bytes(const std::shared_ptr<ov::op::v0::Constant>
     uint64_t bytes = 0;
     for (const auto& input : op->get_output_target_inputs(0)) {
         const auto* moe = ov::as_type<const ov::op::internal::MOECompressed>(input.get_node());
-        if (!moe || !is_routed_param_input(input.get_index())) {
+        if (!moe || !is_routed_param_input(input.get_index()) || is_moe_scale_streamed(moe, input.get_index())) {
             continue;
         }
         const auto slot_count = get_moe_offload_slot_count(*moe, offload_ratio);

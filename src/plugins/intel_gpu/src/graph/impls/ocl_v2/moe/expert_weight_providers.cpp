@@ -82,13 +82,23 @@ void OffloadExpertWeightProvider::reset_cache_if_slots_changed(const RoutedWeigh
 std::vector<moe_otd::SlicedTensor> OffloadExpertWeightProvider::make_sliced_tensors(const RoutedWeightViews& inputs, const RoutedWeightViews& slots) const {
     OPENVINO_ASSERT(_weight_bin_offsets.size() == cldnn::moe_3gemm_fused_compressed::serialized_weight_offset_count, "Unexpected number of MOE weight offsets");
     const size_t num_expert = _config.num_expert;
-    // The weights are streamed as stored in the weights file, the scales and zero points are copied as converted by the pipeline
+    // The weights (and the scales that are file views) are streamed as stored in the weights file, the other scales and the zero points are copied as converted by the pipeline
     std::vector<moe_otd::SlicedTensor> tensors;
     for (size_t i = 0; i < 3; i++) {
         if (slots.weight[i]) {
             tensors.push_back({slots.weight[i], slots.weight[i]->get_layout().bytes_count() / num_expert, nullptr, _weight_bin_offsets[i]});
         }
-        for (const auto& [slot_mem, source] : {std::pair{slots.scale[i], inputs.scale[i]}, std::pair{slots.zp[i], inputs.zp[i]}}) {
+        if (slots.scale[i] && is_scale_streamed(i)) {
+            // The IR stores a scale as [expert, N, groups], the graph consumes it as byfx ([expert, groups, N])
+            const auto& shape = slots.scale[i]->get_layout().get_shape();
+            OPENVINO_ASSERT(shape.size() == 3, "OTD: unexpected shape of a streamed scale: ", shape);
+            moe_otd::SlicedTensor scale{slots.scale[i], slots.scale[i]->get_layout().bytes_count() / num_expert, nullptr, _weight_bin_offsets[3 + i]};
+            scale.transpose_rows = shape[1];
+            scale.transpose_cols = shape[2];
+            scale.element_size = cldnn::data_type_traits::size_of(slots.scale[i]->get_layout().data_type);
+            tensors.push_back(scale);
+        }
+        for (const auto& [slot_mem, source] : {std::pair{is_scale_streamed(i) ? nullptr : slots.scale[i], inputs.scale[i]}, std::pair{slots.zp[i], inputs.zp[i]}}) {
             if (slot_mem) {
                 tensors.push_back({slot_mem, source->get_layout().bytes_count() / num_expert, source});
             }

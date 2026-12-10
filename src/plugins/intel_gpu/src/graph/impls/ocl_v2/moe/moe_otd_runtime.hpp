@@ -100,6 +100,11 @@ struct SlicedTensor {
     size_t slice_size = 0;      // bytes
     cldnn::memory::ptr source;  // device-resident tensor with every slice; null: the slices are read from the weights file
     size_t file_offset = 0;     // of slice 0 in the weights file, used without `source`
+    // A slice read from the file is a row-major [rows, cols] matrix of `element_size`-byte elements that the slot stores transposed ([cols, rows]):
+    // the file holds the layout of the IR, the graph consumes the scales in the byfx layout. 0: stored as is.
+    size_t transpose_rows = 0;
+    size_t transpose_cols = 0;
+    size_t element_size = 0;
 };
 
 /// Loads slice `index` of each tensor into slot `slot` of its slot buffer.

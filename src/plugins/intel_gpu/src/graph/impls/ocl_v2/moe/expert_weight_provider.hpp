@@ -62,6 +62,12 @@ public:
     // True when expert weights are streamed on demand rather than fully resident.
     virtual bool is_offloaded() const = 0;
 
+    // True when the scale of GEMM `gemm` is streamed from the weights file: the scale input itself holds the slots (it is partially
+    // uploaded like the weights) instead of an internal slot buffer being filled from the resident scale.
+    virtual bool is_scale_streamed(size_t /*gemm*/) const {
+        return false;
+    }
+
     // Attempts to simultaneously acquire slots for all requested experts.
     // Returns nullopt if the number of unique experts exceeds resident_capacity()
     // (the caller should fall back to per-expert streaming).

@@ -62,6 +62,9 @@ public:
     size_t resident_capacity() const override {
         return _capacity;
     }
+    bool is_scale_streamed(size_t gemm) const override {
+        return gemm < 3 && _weight_bin_offsets.size() > 3 + gemm && _weight_bin_offsets[3 + gemm] != cldnn::moe_3gemm_fused_compressed::no_weight_file_offset;
+    }
     bool is_offloaded() const override {
         return true;
     }

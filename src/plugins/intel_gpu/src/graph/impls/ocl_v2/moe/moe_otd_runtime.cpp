@@ -237,6 +237,25 @@ void ParallelWeightReader::read(char* dst, size_t size, size_t file_offset) {
     }
 }
 
+namespace {
+void transpose_slice(std::vector<uint8_t>& payload, const SlicedTensor& tensor) {
+    if (tensor.transpose_rows == 0) {
+        return;
+    }
+    const size_t rows = tensor.transpose_rows;
+    const size_t cols = tensor.transpose_cols;
+    const size_t es = tensor.element_size;
+    OPENVINO_ASSERT(rows * cols * es == payload.size(), "OTD: a slice of ", payload.size(), " bytes is not a ", rows, "x", cols, " matrix of ", es, "-byte elements");
+    std::vector<uint8_t> out(payload.size());
+    for (size_t r = 0; r < rows; r++) {
+        for (size_t c = 0; c < cols; c++) {
+            std::memcpy(out.data() + (c * rows + r) * es, payload.data() + (r * cols + c) * es, es);
+        }
+    }
+    payload.swap(out);
+}
+}  // namespace
+
 void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weight_reader, const std::vector<SlicedTensor>& tensors, size_t index, size_t slot) {
     auto* perf = get_perf_counters();
     // Sources and slots outlive the device copies
@@ -262,6 +281,7 @@ void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weigh
         payload.resize(tensor.slice_size);
         const auto t0 = std::chrono::steady_clock::now();
         weight_reader.read(reinterpret_cast<char*>(payload.data()), tensor.slice_size, src_offset);
+        transpose_slice(payload, tensor);
         const auto t1 = std::chrono::steady_clock::now();
         tensor.slots->copy_from(exec_stream, payload.data(), 0, slot * tensor.slice_size, tensor.slice_size, true);
         if (perf) {
@@ -319,7 +339,7 @@ void fill_weights_memory_batch(cldnn::stream& exec_stream,
                                 ", index=",
                                 index);
                 char* direct_dst = nullptr;
-                if (into_slot) {
+                if (into_slot && tensor.transpose_rows == 0) {
                     const auto type = tensor.slots->get_allocation_type();
                     if ((type == cldnn::allocation_type::usm_host || type == cldnn::allocation_type::usm_shared) && tensor.slots->buffer_ptr()) {
                         direct_dst = static_cast<char*>(tensor.slots->buffer_ptr()) + index_and_slot[j].second * tensor.slice_size;
@@ -344,6 +364,7 @@ void fill_weights_memory_batch(cldnn::stream& exec_stream,
             try {
                 const auto t0 = std::chrono::steady_clock::now();
                 weight_reader.read(task.direct_dst ? task.direct_dst : reinterpret_cast<char*>(task.payload.data()), task.tensor->slice_size, task.src_offset);
+                transpose_slice(task.payload, *task.tensor);
                 task.io_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
             } catch (...) {
                 std::lock_guard<std::mutex> lock(error_mutex);

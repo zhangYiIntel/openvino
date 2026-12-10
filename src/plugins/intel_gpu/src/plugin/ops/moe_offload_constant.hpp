@@ -39,6 +39,13 @@ bool is_moe_otd_eligible(const ov::Node* node, std::string* reason = nullptr);
 /// Whether the constant is a routed weight of eligible MoE layers only, i.e. partially uploaded when OFFLOAD_RATIO > 0.
 bool is_moe_constant_offloadable(const std::shared_ptr<ov::op::v0::Constant>& op);
 
+// Whether input `input_index` of the MoE layer is a per-expert scale that is streamed from the weights file together with the weights
+// (an unmodified view of the file, used by this input only). Such a scale constant is partially uploaded and is its own slot buffer.
+bool is_moe_scale_streamed(const ov::Node* node, size_t input_index);
+
+// Whether the constant is only consumed as a streamed scale (see is_moe_scale_streamed)
+bool is_moe_streamed_scale_constant(const std::shared_ptr<ov::op::v0::Constant>& op);
+
 /// Determines the role of a Constant feeding into MOECompressed.
 MoEConstantRole get_moe_constant_role(const std::shared_ptr<ov::op::v0::Constant>& op);
 
