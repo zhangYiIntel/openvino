@@ -50,7 +50,8 @@ bool expert_trace_enabled();
 
 class ParallelWeightReader {
 public:
-    explicit ParallelWeightReader(const std::filesystem::path& weights_path) : _weights_path(weights_path) {}
+    /// `force_direct`: read with O_DIRECT whatever MOE_OTD_READ_MODE says (Linux; a failing direct read falls back to a buffered one)
+    explicit ParallelWeightReader(const std::filesystem::path& weights_path, bool force_direct = false) : _weights_path(weights_path), _force_direct(force_direct) {}
 
     ~ParallelWeightReader() {
         if (_opened) {
@@ -88,6 +89,7 @@ private:
     ov::FileHandle _shared_handle{};
     int _direct_fd = -1;
     bool _direct_tried = false;
+    bool _force_direct = false;
     std::mutex _direct_mutex;
     int open_direct();
     size_t _file_size = 0;
@@ -106,6 +108,9 @@ struct SlicedTensor {
     size_t transpose_cols = 0;
     size_t element_size = 0;
 };
+
+/// Transposes a slice read from the file in place when the tensor is marked for it (see SlicedTensor::transpose_rows); otherwise a no-op.
+void transpose_slice(std::vector<uint8_t>& payload, const SlicedTensor& tensor);
 
 /// Loads slice `index` of each tensor into slot `slot` of its slot buffer.
 /// Slices are read from the weights file as stored, or copied on the device from `source`. The file reads are complete on return;

@@ -183,7 +183,8 @@ bool is_moe_scale_streamed(const ov::Node* node, size_t input_index) {
     static const bool enabled = [] {
         // Opt-in: it saves ~4 GB of resident scales, which pays off when the freed memory buys more expert slots (a lower OFFLOAD_RATIO)
         const char* v = std::getenv("MOE_OTD_STREAM_SCALES");
-        return v && std::atoi(v) != 0;
+        const char* pack = std::getenv("MOE_OTD_PACK");  // a pack file holds the scales too
+        return (v && std::atoi(v) != 0) || (pack && *pack);
     }();
     const auto* moe = ov::as_type<const ov::op::internal::MOECompressed>(node);
     if (!enabled || !moe || !is_routed_scale_input(input_index) || !is_moe_otd_eligible(moe)) {

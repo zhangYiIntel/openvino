@@ -14,6 +14,7 @@
 #include "expert_weight_provider.hpp"
 #include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
 #include "lru_cache.hpp"
+#include "moe_otd_pack.hpp"
 #include "moe_otd_runtime.hpp"
 
 namespace ov::intel_gpu::ocl::moe {
@@ -106,6 +107,8 @@ private:
     std::shared_ptr<LRUCache> _cache;
     moe_otd::ParallelWeightReader _weight_reader;
     bool _bound = false;
+    std::optional<moe_otd::PackLayer> _pack;  // the packed layout of this layer (MOE_OTD_PACK), once looked up
+    bool _pack_checked = false;
     // Handles of the slot buffers the LRU describes, compared only to detect a re-allocation
     std::vector<const void*> _slot_handles;
 };

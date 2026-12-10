@@ -4,6 +4,8 @@
 
 #include "expert_weight_providers.hpp"
 
+#include <algorithm>
+
 #include <unordered_map>
 #include <utility>
 
@@ -119,6 +121,26 @@ void OffloadExpertWeightProvider::load_batch(const std::vector<std::pair<size_t,
         return;
     }
     const auto tensors = make_sliced_tensors(inputs, slots);
+    if (auto* pack = moe_otd::PackFile::get(); pack && tensors.size() == moe_otd::PackLayer::kPieces && is_scale_streamed(0) && is_scale_streamed(1) &&
+                                              is_scale_streamed(2) && std::none_of(tensors.begin(), tensors.end(), [](const auto& t) { return t.source != nullptr; })) {
+        if (!_pack_checked) {
+            _pack_checked = true;
+            const auto weights_size = _weight_reader.file_size();
+            _pack = pack->find(_weight_bin_offsets[0], weights_size);
+            if (!_pack && pack->can_write()) {
+                _pack = pack->write_layer(_weight_bin_offsets[0], weights_size, _config.num_expert, tensors, _weight_reader);
+            }
+        }
+        if (_pack && _pack->num_expert == static_cast<size_t>(_config.num_expert) &&
+            std::equal(tensors.begin(), tensors.end(), _pack->piece_size.begin(), [](const auto& t, size_t size) { return t.slice_size == size; })) {
+            std::array<cldnn::memory::ptr, moe_otd::PackLayer::kPieces> pack_slots;
+            for (size_t i = 0; i < pack_slots.size(); i++) {
+                pack_slots[i] = tensors[i].slots;
+            }
+            moe_otd::fill_packed_batch(stream, pack->reader(), *_pack, pack_slots, expert_and_slot);
+            return;
+        }
+    }
     moe_otd::fill_weights_memory_batch(stream, _weight_reader, tensors, expert_and_slot);
 }
 

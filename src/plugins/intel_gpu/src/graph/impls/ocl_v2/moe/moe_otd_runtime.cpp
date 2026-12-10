@@ -177,7 +177,7 @@ int ParallelWeightReader::open_direct() {
 void ParallelWeightReader::read(char* dst, size_t size, size_t file_offset) {
     ensure_open();
 #ifdef __linux__
-    const int mode = get_read_mode();
+    const int mode = _force_direct ? 2 : get_read_mode();
     if (mode == 2) {
         const int fd = open_direct();
         if (fd >= 0) {
@@ -237,7 +237,6 @@ void ParallelWeightReader::read(char* dst, size_t size, size_t file_offset) {
     }
 }
 
-namespace {
 void transpose_slice(std::vector<uint8_t>& payload, const SlicedTensor& tensor) {
     if (tensor.transpose_rows == 0) {
         return;
@@ -254,7 +253,6 @@ void transpose_slice(std::vector<uint8_t>& payload, const SlicedTensor& tensor) 
     }
     payload.swap(out);
 }
-}  // namespace
 
 void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weight_reader, const std::vector<SlicedTensor>& tensors, size_t index, size_t slot) {
     auto* perf = get_perf_counters();
