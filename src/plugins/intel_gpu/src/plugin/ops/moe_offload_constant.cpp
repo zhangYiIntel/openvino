@@ -4,6 +4,7 @@
 
 #include "moe_offload_constant.hpp"
 
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <fstream>
@@ -395,7 +396,16 @@ PartialUploadDesc try_prepare_partial_upload(cldnn::engine& engine,
     desc.upload_shape[0] = std::min<size_t>(const_shape[0], resident_expert_num);
 
     auto upload_layout = cldnn::layout(desc.upload_shape, out_dtype, const_format);
-    auto upload_mem = engine.allocate_memory(upload_layout, engine.get_preferred_memory_allocation_type(), false);
+    // EXPERIMENT MOE_OTD_SLOT_ALLOC=host|shared: allocate the routed weight slots host-accessible instead of usm_device
+    auto slot_alloc_type = engine.get_preferred_memory_allocation_type();
+    if (const char* v = std::getenv("MOE_OTD_SLOT_ALLOC")) {
+        if (std::string(v) == "host" && engine.supports_allocation(cldnn::allocation_type::usm_host)) {
+            slot_alloc_type = cldnn::allocation_type::usm_host;
+        } else if (std::string(v) == "shared" && engine.supports_allocation(cldnn::allocation_type::usm_shared)) {
+            slot_alloc_type = cldnn::allocation_type::usm_shared;
+        }
+    }
+    auto upload_mem = engine.allocate_memory(upload_layout, slot_alloc_type, false);
     // Reinterpret the smaller physical allocation as the full constant layout so the
     // graph sees the expected shape/layout. This is safe because:
     // 1. constant.cpp marks this data node with skip_device_transfer=true (partial_upload.enabled),

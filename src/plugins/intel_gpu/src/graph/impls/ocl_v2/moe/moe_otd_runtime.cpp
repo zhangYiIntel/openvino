@@ -288,8 +288,13 @@ void fill_weights_memory_batch(cldnn::stream& exec_stream,
         const SlicedTensor* tensor;
         size_t src_offset;
         std::vector<uint8_t> payload;
+        char* direct_dst = nullptr;  // EXPERIMENT MOE_OTD_READ_INTO_SLOT: the slot itself, when it is host-accessible
         uint64_t io_ns = 0;
     };
+    static const bool into_slot = [] {
+        const char* v = std::getenv("MOE_OTD_READ_INTO_SLOT");
+        return v && std::atoi(v) != 0;
+    }();
 
     for (size_t begin = 0; begin < index_and_slot.size(); begin += kMaxJobsPerBatch) {
         const size_t end = std::min(index_and_slot.size(), begin + kMaxJobsPerBatch);
@@ -313,7 +318,22 @@ void fill_weights_memory_batch(cldnn::stream& exec_stream,
                                 weight_file_size,
                                 ", index=",
                                 index);
-                tasks.push_back({&tensor, src_offset, std::vector<uint8_t>(tensor.slice_size), 0});
+                char* direct_dst = nullptr;
+                if (into_slot) {
+                    const auto type = tensor.slots->get_allocation_type();
+                    if ((type == cldnn::allocation_type::usm_host || type == cldnn::allocation_type::usm_shared) && tensor.slots->buffer_ptr()) {
+                        direct_dst = static_cast<char*>(tensor.slots->buffer_ptr()) + index_and_slot[j].second * tensor.slice_size;
+                    }
+                }
+                static std::once_flag diag_once;
+                if (into_slot)
+                std::call_once(diag_once, [&] {
+                    std::fprintf(stderr, "[OTD_READ] slot_alloc_type=%d (usm_host=%d usm_shared=%d usm_device=%d) into_slot=%d direct_dst=%s file_offset%%4096=%zu\n",
+                                 static_cast<int>(tensor.slots->get_allocation_type()), static_cast<int>(cldnn::allocation_type::usm_host),
+                                 static_cast<int>(cldnn::allocation_type::usm_shared), static_cast<int>(cldnn::allocation_type::usm_device), into_slot ? 1 : 0,
+                                 direct_dst ? "yes" : "no", static_cast<size_t>(tensor.file_offset % 4096));
+                });
+                tasks.push_back({&tensor, src_offset, direct_dst ? std::vector<uint8_t>() : std::vector<uint8_t>(tensor.slice_size), direct_dst, 0});
             }
         }
 
@@ -323,7 +343,7 @@ void fill_weights_memory_batch(cldnn::stream& exec_stream,
             auto& task = tasks[i];
             try {
                 const auto t0 = std::chrono::steady_clock::now();
-                weight_reader.read(reinterpret_cast<char*>(task.payload.data()), task.tensor->slice_size, task.src_offset);
+                weight_reader.read(task.direct_dst ? task.direct_dst : reinterpret_cast<char*>(task.payload.data()), task.tensor->slice_size, task.src_offset);
                 task.io_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
             } catch (...) {
                 std::lock_guard<std::mutex> lock(error_mutex);
@@ -353,7 +373,9 @@ void fill_weights_memory_batch(cldnn::stream& exec_stream,
                 }
                 auto& task = tasks[next_task++];
                 const auto t1 = std::chrono::steady_clock::now();
-                tensor.slots->copy_from(exec_stream, task.payload.data(), 0, slot * tensor.slice_size, tensor.slice_size, true);
+                if (!task.direct_dst) {
+                    tensor.slots->copy_from(exec_stream, task.payload.data(), 0, slot * tensor.slice_size, tensor.slice_size, true);
+                }
                 if (perf) {
                     const auto t2 = std::chrono::steady_clock::now();
                     perf->disk_io_ns.fetch_add(task.io_ns, std::memory_order_relaxed);
