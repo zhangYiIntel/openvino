@@ -121,6 +121,15 @@ void OffloadExpertWeightProvider::load_batch(const std::vector<std::pair<size_t,
     if (expert_and_slot.empty()) {
         return;
     }
+    // DIAGNOSTIC MOE_OTD_SKIP_LOAD=1: the experts are marked loaded without reading anything (the output is garbage). The lookups and the LRU
+    // go on as usual, so the time of the rest of the model (compute, routing, host sync) can be measured without the loads.
+    static const bool skip_load = [] {
+        const char* v = std::getenv("MOE_OTD_SKIP_LOAD");
+        return v && std::atoi(v) != 0;
+    }();
+    if (skip_load) {
+        return;
+    }
     const auto tensors = make_sliced_tensors(inputs, slots);
     // Accounts the wall time and the bytes of this call, whichever path loads
     struct LoadTimer {
