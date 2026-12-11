@@ -31,8 +31,11 @@
 #define CHUNKS_K      (K_SIZE / K_CHUNK)
 #define W_GROUPS_K    (K_SIZE / WEI_GROUP_SIZE)
 #define CHUNK         (SIMD * K_CHUNK)
-#define NCHUNK        (K_SIZE / CHUNK)
-#if (K_SIZE % CHUNK) != 0 || (WEI_GROUP_SIZE % K_CHUNK) != 0 || (N_SIZE % (SGN * NB)) != 0
+#define NCHUNK        ((K_SIZE + CHUNK - 1) / CHUNK)
+// K is a whole number of granules; the last chunk is partial when K is not a multiple of CHUNK, and its lanes past
+// the end of K take no part
+#define K_TAIL        ((K_SIZE % CHUNK) != 0)
+#if (K_SIZE % K_CHUNK) != 0 || (WEI_GROUP_SIZE % K_CHUNK) != 0 || (N_SIZE % (SGN * NB)) != 0
 #   error "moe_3gemm_int3.cl - invalid GEMV configuration"
 #endif
 #if GEMV_DOWN
@@ -183,13 +186,22 @@ KERNEL(moe_int3_gemv)(
             acc[m][j] = 0.0f;
 
     unroll_for (uint c = 0; c < NCHUNK; ++c) {
-        const uint gi = c * SIMD + lane;
+        uint gi = c * SIMD + lane;
+#if K_TAIL
+        // Lanes past the end of K reuse the last granule with zero activations: no out-of-range read, no contribution
+        const bool in_k = gi < CHUNKS_K;
+        gi = in_k ? gi : CHUNKS_K - 1;
+#endif
         const uint wg = gi * K_CHUNK / WEI_GROUP_SIZE;
         half a[K_CHUNK];
         unroll_for (uint j = 0; j < K_CHUNK; j += 8) {
             const half8 v = vload8(0, xr + gi * K_CHUNK + j);
             unroll_for (uint t = 0; t < 8; ++t)
+#if K_TAIL
+                a[j + t] = in_k ? v[t] : (half)0.0f;
+#else
                 a[j + t] = v[t];
+#endif
         }
 #if HAS_ZP
         // Activation sum of the granule, for the zero point
@@ -241,5 +253,6 @@ KERNEL(moe_int3_gemv)(
 #undef W_GROUPS_K
 #undef CHUNK
 #undef NCHUNK
+#undef K_TAIL
 #undef MATS
 #undef EXPERTS_PER_TOKEN
