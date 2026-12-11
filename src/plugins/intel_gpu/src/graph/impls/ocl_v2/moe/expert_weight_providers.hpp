@@ -14,6 +14,7 @@
 #include "expert_weight_provider.hpp"
 #include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
 #include "lru_cache.hpp"
+#include "moe_otd_pack.hpp"
 #include "moe_otd_runtime.hpp"
 
 namespace ov::intel_gpu::ocl::moe {
@@ -70,6 +71,9 @@ public:
     size_t demand_top_k() const {
         return _config.top_k;
     }
+    bool is_scale_streamed(size_t gemm) const override {
+        return gemm < 3 && _weight_bin_offsets.size() > 3 + gemm && _weight_bin_offsets[3 + gemm] != cldnn::moe_3gemm_fused_compressed::no_weight_file_offset;
+    }
     bool is_offloaded() const override {
         return true;
     }
@@ -105,6 +109,12 @@ private:
     // The engine may re-allocate an internal buffer, and then the experts loaded into it are gone
     void reset_cache_if_slots_changed(const RoutedWeightViews& slots);
     void load(uint32_t expert, size_t slot, const RoutedWeightViews& inputs, const RoutedWeightViews& slots, cldnn::stream& stream);
+    // Loads several experts into their slots, reading their file slices concurrently
+    void load_batch(const std::vector<std::pair<size_t, size_t>>& expert_and_slot,
+                    const RoutedWeightViews& inputs,
+                    const RoutedWeightViews& slots,
+                    cldnn::stream& stream);
+    std::vector<moe_otd::SlicedTensor> make_sliced_tensors(const RoutedWeightViews& inputs, const RoutedWeightViews& slots) const;
 
     size_t _capacity = 0;
     cldnn::MOECompressed::Config _config{};
@@ -116,6 +126,8 @@ private:
     cldnn::moe_weights* _resident = nullptr;
     std::vector<moe_otd::SlicedTensor> _load_tensors;
     bool _bound = false;
+    std::optional<moe_otd::PackLayer> _pack;  // the packed layout of this layer (MOE_OTD_PACK), once looked up
+    bool _pack_checked = false;
     // Handles of the slot buffers the LRU describes, compared only to detect a re-allocation
     std::vector<const void*> _slot_handles;
 };

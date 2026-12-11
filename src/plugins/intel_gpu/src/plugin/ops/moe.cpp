@@ -30,8 +30,8 @@ using namespace cldnn;
 // Resolves OTD (offload-to-disk) parameters for a GEMM3_SWIGLU MOECompressed op.
 // OFFLOAD_RATIO specifies the percentage of experts offloaded to disk (0-100).
 // For ratios 1-100, GPU-resident LRU slots = max(1, num_expert * (100 - ratio) / 100); ratio=0 means all resident (no OTD).
-// Only the routed weights are streamed, and only if the graph consumes them exactly as stored in the weights file;
-// otherwise the layer stays fully resident. Scales and zero points are always resident.
+// The routed weights (and the per-expert scales that are unmodified file views) are streamed, and only if the graph consumes them exactly as stored in the weights file;
+// otherwise the layer stays fully resident. Zero points are always resident.
 // Returns true when OTD is enabled (lru_expert_num > 0).
 static bool prepare_moe_otd_params(ProgramBuilder& p,
                                    const std::shared_ptr<ov::op::internal::MOECompressed>& op,
@@ -63,6 +63,14 @@ static bool prepare_moe_otd_params(ProgramBuilder& p,
     for (const auto index : {input_idx::weight_0, input_idx::weight_1, input_idx::weight_2}) {
         const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(static_cast<size_t>(index)));
         weight_bin_offsets.push_back(get_weights_file_offset(*constant, weights_path));
+    }
+    for (const auto index : {input_idx::scale_0, input_idx::scale_1, input_idx::scale_2}) {
+        if (is_moe_scale_streamed(op.get(), static_cast<size_t>(index))) {
+            const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(static_cast<size_t>(index)));
+            weight_bin_offsets.push_back(get_weights_file_offset(*constant, weights_path));
+        } else {
+            weight_bin_offsets.push_back(cldnn::moe_3gemm_fused_compressed::no_weight_file_offset);
+        }
     }
     return true;
 }

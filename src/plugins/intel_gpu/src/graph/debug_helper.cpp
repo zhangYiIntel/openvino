@@ -989,10 +989,12 @@ NetworkDebugHelper::NetworkDebugHelper(network& net) : m_network(net), m_iter(ne
     if (config.get_dump_memory_pool()) {
         const auto& iters = config.get_dump_iterations();
         if (iters.empty() || iters.find(m_iter) != iters.end()) {
+            m_start_snapshot = collect_memory_snapshot();
+            m_has_start_snapshot = true;
             GPU_DEBUG_COUT << "============================================================================" << std::endl;
             GPU_DEBUG_COUT << "Start network execution (net_id : " << net_id << ", iter :" << m_iter << ")" << std::endl;
             if (m_iter == 0 && net_id > 0) {
-                dump_memory_pool(config.get_dump_memory_pool_path(), m_iter);
+                dump_memory_pool(config.get_dump_memory_pool_path(), m_iter, false);
                 GPU_DEBUG_COUT << "============================================================================" << std::endl;
             }
         }
@@ -1071,7 +1073,7 @@ NetworkDebugHelper::~NetworkDebugHelper() {
     if (config.get_dump_memory_pool()) {
         const auto& iters = config.get_dump_iterations();
         if (iters.empty() || iters.find(m_iter) != iters.end()) {
-            dump_memory_pool(config.get_dump_memory_pool_path(), m_iter);
+            dump_memory_pool(config.get_dump_memory_pool_path(), m_iter, true);
             GPU_DEBUG_COUT << "============================================================================" << std::endl;
         }
     }
@@ -1083,7 +1085,60 @@ NetworkDebugHelper::~NetworkDebugHelper() {
     m_network.iteration++;
 }
 
-void NetworkDebugHelper::dump_memory_pool(std::string dump_path, int64_t curr_iter) const {
+NetworkDebugHelper::MemSnapshot NetworkDebugHelper::collect_memory_snapshot() const {
+    // Size of the memory that is physically allocated behind a memory object. It differs from memory::size() (the layout size)
+    // when a smaller buffer is reinterpreted as a bigger layout, e.g. the partially uploaded MoE expert weights of the offload mode.
+    auto physical_size = [](const memory::ptr& mem) -> size_t {
+        const auto tracker = mem->get_mem_tracker();
+        return tracker ? tracker->size() : mem->size();
+    };
+    // The same allocation can be reported by several primitives (shared or reinterpreted buffers): count it only once.
+    auto identity = [](const memory::ptr& mem) -> const void* {
+        const auto tracker = mem->get_mem_tracker();
+        return tracker ? static_cast<const void*>(tracker.get()) : static_cast<const void*>(mem.get());
+    };
+    auto get_constants_mem_size = [&](allocation_type type, bool logical) -> int64_t {
+        std::unordered_set<const void*> counted;
+        int64_t mem_size = 0;
+        for (auto& prim : m_network._primitives) {
+            if (!prim.second->get_node().is_constant()) {
+                continue;
+            }
+            for (size_t i = 0; i < prim.second->outputs_memory_count(); i++) {
+                auto mem = prim.second->output_memory_ptr(i);
+                if (mem && mem->get_allocation_type() == type && counted.insert(identity(mem)).second) {
+                    mem_size += static_cast<int64_t>(logical ? mem->size() : physical_size(mem));
+                }
+            }
+        }
+        return mem_size;
+    };
+    auto get_variables_mem_size = [&](allocation_type type) -> int64_t {
+        int64_t mem_size = 0;
+        for (const auto& var : m_network.get_variables()) {
+            if (var.second->get_memory() && var.second->get_memory()->get_allocation_type() == type) {
+                mem_size += static_cast<int64_t>(var.second->get_actual_mem_size());
+            }
+        }
+        return mem_size;
+    };
+    auto& engine = m_network.get_engine();
+    auto& pool = m_network.get_memory_pool();
+    MemSnapshot s;
+    s.host_total = static_cast<int64_t>(engine.get_used_device_memory(allocation_type::usm_host));
+    s.device_total = static_cast<int64_t>(engine.get_used_device_memory(allocation_type::usm_device));
+    s.cl_mem_total = static_cast<int64_t>(engine.get_used_device_memory(allocation_type::cl_mem));
+    s.pool_host = static_cast<int64_t>(pool.get_total_mem_pool_size(allocation_type::usm_host));
+    s.pool_device = static_cast<int64_t>(pool.get_total_mem_pool_size(allocation_type::usm_device));
+    s.const_host = get_constants_mem_size(allocation_type::usm_host, false);
+    s.const_device = get_constants_mem_size(allocation_type::usm_device, false);
+    s.const_device_logical = get_constants_mem_size(allocation_type::usm_device, true);
+    s.var_host = get_variables_mem_size(allocation_type::usm_host);
+    s.var_device = get_variables_mem_size(allocation_type::usm_device);
+    return s;
+}
+
+void NetworkDebugHelper::dump_memory_pool(std::string dump_path, int64_t curr_iter, bool is_end) const {
     auto* prog = m_network.get_program().get();
     const auto& config = prog->get_config();
 
@@ -1092,28 +1147,6 @@ void NetworkDebugHelper::dump_memory_pool(std::string dump_path, int64_t curr_it
         m_network.get_memory_pool().dump(m_network.get_id(), curr_iter, dump_path);
     }
 
-    auto get_constants_mem_size = [&](allocation_type type) -> size_t {
-        size_t mem_size = 0;
-        for (auto& prim : m_network._primitives) {
-            if (prim.second->get_node().is_constant()) {
-                for (size_t i = 0; i < prim.second->outputs_memory_count(); i++) {
-                    if (prim.second->output_memory_ptr(i)->get_allocation_type() == type) {
-                        mem_size += prim.second->output_memory_ptr(i)->size();
-                    }
-                }
-            }
-        }
-        return mem_size;
-    };
-    auto get_variables_mem_size = [&](allocation_type type) -> size_t {
-        size_t mem_size = 0;
-        for (const auto& var : m_network.get_variables()) {
-            if (var.second->get_memory() && var.second->get_memory()->get_allocation_type() == type) {
-                mem_size += var.second->get_actual_mem_size();
-            }
-        }
-        return mem_size;
-    };
     auto get_parameters_mem_size = [&]() -> size_t {
         size_t mem_size = 0;
         for (auto& prim : m_network._inputs) {
@@ -1126,36 +1159,49 @@ void NetworkDebugHelper::dump_memory_pool(std::string dump_path, int64_t curr_it
         }
         return mem_size;
     };
-    auto get_mb_size = [&](int64_t size) -> std::string {
-        if (size == 0) {
-            return "0 MB";
-        }
-        return std::to_string(static_cast<float>(size) / (1024 * 1024)) + " MB";
+    auto mb = [](int64_t size) -> std::string {
+        return size == 0 ? "0 MB" : std::to_string(static_cast<float>(size) / (1024 * 1024)) + " MB";
     };
-    int64_t usm_host_const_mem_size = get_constants_mem_size(allocation_type::usm_host);
-    int64_t usm_device_const_mem_size = get_constants_mem_size(allocation_type::usm_device);
-    int64_t usm_host_var_mem_size = get_variables_mem_size(allocation_type::usm_host);
-    int64_t usm_device_var_mem_size = get_variables_mem_size(allocation_type::usm_device);
-    int64_t param_mem_size = get_parameters_mem_size();
-    int64_t host_mem_size = m_network.get_engine().get_used_device_memory(allocation_type::usm_host);
-    int64_t device_mem_size = m_network.get_engine().get_used_device_memory(allocation_type::usm_device);
-    int64_t usm_host_mem_pool_size = m_network.get_memory_pool().get_total_mem_pool_size(allocation_type::usm_host);
-    int64_t usm_host_etc_size = host_mem_size - usm_host_mem_pool_size - usm_host_const_mem_size - usm_host_var_mem_size;
-    int64_t usm_device_mem_pool_size = m_network.get_memory_pool().get_total_mem_pool_size(allocation_type::usm_device);
-    int64_t usm_device_etc_size = device_mem_size - usm_device_mem_pool_size - usm_device_const_mem_size - usm_device_var_mem_size;
+    auto signed_mb = [&](int64_t size) -> std::string {
+        return (size > 0 ? "+" : "") + mb(size);
+    };
+
+    const MemSnapshot s = collect_memory_snapshot();
+    // Host and device allocations come from the same physical memory on integrated GPUs, so the sum is what matters there.
+    const bool unified = m_network.get_engine().get_device_info().dev_type == device_type::integrated_gpu;
+
     GPU_DEBUG_COUT << "------------------------------------------------------------------------" << std::endl;
-    GPU_DEBUG_COUT << "Memory statistics for (net_id:" << m_network.get_id() << ", iter:" << curr_iter << ")" << std::endl;
-    GPU_DEBUG_COUT << " * Parameter             : " << get_mb_size(param_mem_size) << std::endl;
-    GPU_DEBUG_COUT << " Total host mem size     : " << get_mb_size(host_mem_size) << std::endl;
-    GPU_DEBUG_COUT << " * Memory pool @ host    : " << get_mb_size(usm_host_mem_pool_size) << std::endl;
-    GPU_DEBUG_COUT << " * Constant @ host       : " << get_mb_size(usm_host_const_mem_size) << std::endl;
-    GPU_DEBUG_COUT << " * Variable @ host       : " << get_mb_size(usm_host_var_mem_size) << std::endl;
-    GPU_DEBUG_COUT << " * ETC @ host            : " << get_mb_size(usm_host_etc_size) << std::endl;
-    GPU_DEBUG_COUT << " Total device mem size   : " << get_mb_size(device_mem_size) << std::endl;
-    GPU_DEBUG_COUT << " * Memory pool @ device  : " << get_mb_size(usm_device_mem_pool_size) << std::endl;
-    GPU_DEBUG_COUT << " * Constant @ device     : " << get_mb_size(usm_device_const_mem_size) << std::endl;
-    GPU_DEBUG_COUT << " * Variable @ device     : " << get_mb_size(usm_device_var_mem_size) << std::endl;
-    GPU_DEBUG_COUT << " * ETC @ device          : " << get_mb_size(usm_device_etc_size) << std::endl;
+    GPU_DEBUG_COUT << "Memory statistics for (net_id:" << m_network.get_id() << ", iter:" << curr_iter << ")" << (is_end ? " [end of infer]" : " [start of infer]")
+                   << std::endl;
+    GPU_DEBUG_COUT << " [Total/ETC are engine-wide (all networks); pool/constant/variable are of this network only]" << std::endl;
+    GPU_DEBUG_COUT << " * Parameter             : " << mb(get_parameters_mem_size()) << std::endl;
+    GPU_DEBUG_COUT << " Total host mem size     : " << mb(s.host_total) << std::endl;
+    GPU_DEBUG_COUT << " * Memory pool @ host    : " << mb(s.pool_host) << std::endl;
+    GPU_DEBUG_COUT << " * Constant @ host       : " << mb(s.const_host) << std::endl;
+    GPU_DEBUG_COUT << " * Variable @ host       : " << mb(s.var_host) << std::endl;
+    GPU_DEBUG_COUT << " * ETC @ host            : " << mb(s.etc_host()) << std::endl;
+    GPU_DEBUG_COUT << " Total device mem size   : " << mb(s.device_total) << std::endl;
+    GPU_DEBUG_COUT << " * Memory pool @ device  : " << mb(s.pool_device) << std::endl;
+    GPU_DEBUG_COUT << " * Constant @ device     : " << mb(s.const_device) << " (physically allocated)" << std::endl;
+    if (s.const_device_logical != s.const_device) {
+        GPU_DEBUG_COUT << "   (logical size " << mb(s.const_device_logical) << ": partially uploaded constants, e.g. offloaded MoE experts)" << std::endl;
+    }
+    GPU_DEBUG_COUT << " * Variable @ device     : " << mb(s.var_device) << std::endl;
+    GPU_DEBUG_COUT << " * ETC @ device          : " << mb(s.etc_device()) << std::endl;
+    GPU_DEBUG_COUT << " cl_mem (remote tensors, e.g. KV cache / states; not in the totals above) : " << mb(s.cl_mem_total) << std::endl;
+    if (unified) {
+        GPU_DEBUG_COUT << " Total host + device (unified memory) : " << mb(s.host_total + s.device_total) << std::endl;
+    }
+    if (is_end && m_has_start_snapshot) {
+        const auto& b = m_start_snapshot;
+        GPU_DEBUG_COUT << " Delta of this infer (end - start):" << std::endl;
+        GPU_DEBUG_COUT << "   * host total " << signed_mb(s.host_total - b.host_total) << ", device total " << signed_mb(s.device_total - b.device_total)
+                       << ", cl_mem " << signed_mb(s.cl_mem_total - b.cl_mem_total) << std::endl;
+        GPU_DEBUG_COUT << "   * pool @ host " << signed_mb(s.pool_host - b.pool_host) << ", pool @ device " << signed_mb(s.pool_device - b.pool_device)
+                       << std::endl;
+        GPU_DEBUG_COUT << "   * ETC @ host " << signed_mb(s.etc_host() - b.etc_host()) << ", ETC @ device " << signed_mb(s.etc_device() - b.etc_device())
+                       << "  (memory first allocated by this infer outside the pool, e.g. non-reusable internal buffers)" << std::endl;
+    }
     GPU_DEBUG_COUT << "------------------------------------------------------------------------" << std::endl;
 }
 

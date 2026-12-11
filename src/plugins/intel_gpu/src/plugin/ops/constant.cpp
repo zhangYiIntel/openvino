@@ -118,6 +118,10 @@ static void upload_to_device(ProgramBuilder& p, cldnn::memory& dst, const char* 
 static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const std::shared_ptr<ov::op::v0::Constant>& op, const ConstProperties& props) {
     cldnn::tensor constTensor = getConstTensor(const_shape);
     auto constFormat = cldnn::format::get_default_format(const_shape.size());
+    if (p.get_config().get_offload_ratio() > 0 && is_moe_streamed_scale_constant(op)) {
+        // The slots of a streamed scale are filled from the weights file in the byfx layout the MoE kernels read, which spares the reorder
+        constFormat = cldnn::format::byfx;
+    }
 
     if (props.needsBatchInterpretation) {
         constTensor.batch[0] = static_cast<ov::Dimension::value_type>(constTensor.count());

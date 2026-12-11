@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
@@ -37,6 +38,8 @@ struct OtdPerfCounters {
     std::atomic<uint64_t> gpu_misses{0};
     std::atomic<uint64_t> disk_io_ns{0};
     std::atomic<uint64_t> gpu_copy_ns{0};
+    std::atomic<uint64_t> load_wall_ns{0};  // wall time of the expert loads of the calling thread (all the reads of a layer overlap)
+    std::atomic<uint64_t> load_bytes{0};
     std::atomic<uint64_t> tensor_load_count{0};
     std::atomic<uint64_t> batched_fallbacks{0};
     std::atomic<uint64_t> grouped_fallbacks{0};
@@ -63,9 +66,20 @@ bool les_prediction_compare_enabled();
 uint64_t les_device_time(cldnn::stream& stream);
 void les_trace_interval(const char* kind, uint64_t start, uint64_t end);
 
+// With MOE_OTD_PERF_LOG=2, prints the counters accumulated since the previous call (one line per infer that did expert lookups).
+// Called once at the end of every network execution; a no-op unless the level is >= 2.
+void perf_log_infer_end();
+
+/// With MOE_OTD_TRACE_FILE=<path>, appends one line per expert lookup call: `<exec> <provider> <S|A> <expert>:<miss> ...` where `exec` is the
+/// number of network executions finished so far, `S` is a simultaneous acquisition (experts de-duplicated, in first-seen order) and `A` a single one.
+/// For offline analysis of the expert access pattern; a no-op when the variable is not set.
+void trace_expert_lookup(const void* provider, bool simultaneous, const std::vector<std::pair<uint32_t, bool>>& experts_and_miss);
+bool expert_trace_enabled();
+
 class ParallelWeightReader {
 public:
-    explicit ParallelWeightReader(const std::filesystem::path& weights_path) : _weights_path(weights_path) {}
+    /// `force_direct`: read with O_DIRECT whatever MOE_OTD_READ_MODE says (Linux; a failing direct read falls back to a buffered one)
+    explicit ParallelWeightReader(const std::filesystem::path& weights_path, bool force_direct = false) : _weights_path(weights_path), _force_direct(force_direct) {}
 
     ~ParallelWeightReader() {
         if (_opened) {
@@ -85,12 +99,9 @@ public:
         return _file_size;
     }
 
-    void read(char* dst, size_t size, size_t file_offset) {
-        ensure_open();
-        if (!ov::util::positional_read(_shared_handle, dst, size, file_offset)) {
-            OPENVINO_THROW("Failed to read enough bytes from OTD weight file");
-        }
-    }
+    /// Thread-safe: may be called concurrently (positional reads; on Windows every call uses its own handle).
+    /// MOE_OTD_READ_MODE=2 reads with O_DIRECT (Linux, off by default; unaligned slices go through an aligned bounce buffer, failures fall back to buffered).
+    void read(char* dst, size_t size, size_t file_offset);
 
 private:
     void ensure_open() {
@@ -105,6 +116,11 @@ private:
     std::filesystem::path _weights_path;
     std::once_flag _open_once;
     ov::FileHandle _shared_handle{};
+    int _direct_fd = -1;
+    bool _direct_tried = false;
+    bool _force_direct = false;
+    std::mutex _direct_mutex;
+    int open_direct();
     size_t _file_size = 0;
     bool _opened = false;
 };
@@ -115,7 +131,15 @@ struct SlicedTensor {
     size_t slice_size = 0;      // bytes
     cldnn::memory::ptr source;  // device-resident tensor with every slice; null: the slices are read from the weights file
     size_t file_offset = 0;     // of slice 0 in the weights file, used without `source`
+    // A slice read from the file is a row-major [rows, cols] matrix of `element_size`-byte elements that the slot stores transposed ([cols, rows]):
+    // the file holds the layout of the IR, the graph consumes the scales in the byfx layout. 0: stored as is.
+    size_t transpose_rows = 0;
+    size_t transpose_cols = 0;
+    size_t element_size = 0;
 };
+
+/// Transposes a slice read from the file in place when the tensor is marked for it (see SlicedTensor::transpose_rows); otherwise a no-op.
+void transpose_slice(std::vector<uint8_t>& payload, const SlicedTensor& tensor);
 
 /// Loads slice `index` of each tensor into slot `slot` of its slot buffer.
 /// Slices are read from the weights file as stored, or copied on the device from `source`. The file reads are complete on return;
@@ -141,5 +165,13 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
                                                          LookaheadStagingPool* staging_pool = nullptr,
                                                          bool defer_completion = false,
                                                          const cl::CommandQueue* copy_queue = nullptr);
+
+/// Same as fill_weights_memory for several (slice index, slot) pairs at once. All the file reads of the batch are issued concurrently
+/// (the weights file is read with positional reads, so they are independent), then the device copies are enqueued in order on the calling thread.
+/// The result is identical to calling fill_weights_memory for each pair in sequence.
+void fill_weights_memory_batch(cldnn::stream& exec_stream,
+                               ParallelWeightReader& weight_reader,
+                               const std::vector<SlicedTensor>& tensors,
+                               const std::vector<std::pair<size_t, size_t>>& index_and_slot);
 
 }  // namespace ov::intel_gpu::ocl::moe_otd

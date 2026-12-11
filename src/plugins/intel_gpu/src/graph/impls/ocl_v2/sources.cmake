@@ -53,6 +53,8 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_mask_gen.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_otd_runtime.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_otd_runtime.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/moe/moe_otd_pack.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/moe/moe_otd_pack.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_router_fused_opt.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_router_fused_opt.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_scatter_reduction_base.hpp

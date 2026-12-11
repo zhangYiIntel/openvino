@@ -4,6 +4,9 @@
 
 #include "expert_weight_providers.hpp"
 
+#include <algorithm>
+#include <chrono>
+
 #include <unordered_map>
 #include <utility>
 
@@ -89,22 +92,93 @@ void OffloadExpertWeightProvider::reset_cache_if_slots_changed(const RoutedWeigh
     }
 }
 
-void OffloadExpertWeightProvider::load(uint32_t expert, size_t slot, const RoutedWeightViews& inputs, const RoutedWeightViews& slots, cldnn::stream& stream) {
+std::vector<moe_otd::SlicedTensor> OffloadExpertWeightProvider::make_sliced_tensors(const RoutedWeightViews& inputs, const RoutedWeightViews& slots) const {
     OPENVINO_ASSERT(_weight_bin_offsets.size() == cldnn::moe_3gemm_fused_compressed::serialized_weight_offset_count, "Unexpected number of MOE weight offsets");
     const size_t num_expert = _config.num_expert;
-    // The weights are streamed as stored in the weights file, the scales and zero points are copied as converted by the pipeline
+    // The weights (and the scales that are file views) are streamed as stored in the weights file, the other scales and the zero points are copied as converted by the pipeline
     std::vector<moe_otd::SlicedTensor> tensors;
     for (size_t i = 0; i < 3; i++) {
         if (slots.weight[i]) {
             tensors.push_back({slots.weight[i], slots.weight[i]->get_layout().bytes_count() / num_expert, nullptr, _weight_bin_offsets[i]});
         }
-        for (const auto& [slot_mem, source] : {std::pair{slots.scale[i], inputs.scale[i]}, std::pair{slots.zp[i], inputs.zp[i]}}) {
+        if (slots.scale[i] && is_scale_streamed(i)) {
+            // The IR stores a scale as [expert, N, groups], the graph consumes it as byfx ([expert, groups, N])
+            const auto& shape = slots.scale[i]->get_layout().get_shape();
+            OPENVINO_ASSERT(shape.size() == 3, "OTD: unexpected shape of a streamed scale: ", shape);
+            moe_otd::SlicedTensor scale{slots.scale[i], slots.scale[i]->get_layout().bytes_count() / num_expert, nullptr, _weight_bin_offsets[3 + i]};
+            scale.transpose_rows = shape[1];
+            scale.transpose_cols = shape[2];
+            scale.element_size = cldnn::data_type_traits::size_of(slots.scale[i]->get_layout().data_type);
+            tensors.push_back(scale);
+        }
+        for (const auto& [slot_mem, source] : {std::pair{is_scale_streamed(i) ? nullptr : slots.scale[i], inputs.scale[i]}, std::pair{slots.zp[i], inputs.zp[i]}}) {
             if (slot_mem) {
                 tensors.push_back({slot_mem, source->get_layout().bytes_count() / num_expert, source});
             }
         }
     }
-    moe_otd::fill_weights_memory(stream, _weight_reader, tensors, expert, slot);
+    return tensors;
+}
+
+void OffloadExpertWeightProvider::load(uint32_t expert, size_t slot, const RoutedWeightViews& inputs, const RoutedWeightViews& slots, cldnn::stream& stream) {
+    load_batch({{expert, slot}}, inputs, slots, stream);
+}
+
+void OffloadExpertWeightProvider::load_batch(const std::vector<std::pair<size_t, size_t>>& expert_and_slot,
+                                             const RoutedWeightViews& inputs,
+                                             const RoutedWeightViews& slots,
+                                             cldnn::stream& stream) {
+    if (expert_and_slot.empty()) {
+        return;
+    }
+    // DIAGNOSTIC MOE_OTD_SKIP_LOAD=1: the experts are marked loaded without reading anything (the output is garbage). The lookups and the LRU
+    // go on as usual, so the time of the rest of the model (compute, routing, host sync) can be measured without the loads.
+    static const bool skip_load = [] {
+        const char* v = std::getenv("MOE_OTD_SKIP_LOAD");
+        return v && std::atoi(v) != 0;
+    }();
+    if (skip_load) {
+        return;
+    }
+    const auto tensors = make_sliced_tensors(inputs, slots);
+    // Accounts the wall time and the bytes of this call, whichever path loads
+    struct LoadTimer {
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        uint64_t bytes;
+        ~LoadTimer() {
+            if (auto* perf = moe_otd::get_perf_counters()) {
+                perf->load_wall_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                                             std::memory_order_relaxed);
+                perf->load_bytes.fetch_add(bytes, std::memory_order_relaxed);
+            }
+        }
+    } load_timer{std::chrono::steady_clock::now(), 0};
+    for (const auto& tensor : tensors) {
+        if (!tensor.source) {
+            load_timer.bytes += tensor.slice_size * expert_and_slot.size();
+        }
+    }
+    if (auto* pack = moe_otd::PackFile::get(); pack && tensors.size() == moe_otd::PackLayer::kPieces && is_scale_streamed(0) && is_scale_streamed(1) &&
+                                              is_scale_streamed(2) && std::none_of(tensors.begin(), tensors.end(), [](const auto& t) { return t.source != nullptr; })) {
+        if (!_pack_checked) {
+            _pack_checked = true;
+            const auto weights_size = _weight_reader.file_size();
+            _pack = pack->find(_weight_bin_offsets[0], weights_size);
+            if (!_pack && pack->can_write()) {
+                _pack = pack->write_layer(_weight_bin_offsets[0], weights_size, _config.num_expert, tensors, _weight_reader);
+            }
+        }
+        if (_pack && _pack->num_expert == static_cast<size_t>(_config.num_expert) &&
+            std::equal(tensors.begin(), tensors.end(), _pack->piece_size.begin(), [](const auto& t, size_t size) { return t.slice_size == size; })) {
+            std::array<cldnn::memory::ptr, moe_otd::PackLayer::kPieces> pack_slots;
+            for (size_t i = 0; i < pack_slots.size(); i++) {
+                pack_slots[i] = tensors[i].slots;
+            }
+            moe_otd::fill_packed_batch(stream, pack->reader(), *_pack, pack_slots, expert_and_slot);
+            return;
+        }
+    }
+    moe_otd::fill_weights_memory_batch(stream, _weight_reader, tensors, expert_and_slot);
 }
 
 void OffloadExpertWeightProvider::configure_routed_views(const RoutedWeightViews& inputs, const RoutedWeightViews& slots) {
@@ -141,6 +215,19 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
     std::vector<size_t> slots(experts.size());
     auto* perf = moe_otd::get_perf_counters();
 
+    // The lookups of this call, for MOE_OTD_TRACE_FILE
+    std::vector<std::pair<uint32_t, bool>> traced;
+    const bool tracing = moe_otd::expert_trace_enabled();
+    // The misses of this call are loaded together, so that their file reads overlap
+    std::vector<std::pair<size_t, size_t>> pending;
+    auto flush_pending = [&]() {
+        load_batch(pending, inputs, slot_buffers, stream);
+        for (const auto& expert_and_slot : pending) {
+            _cache->set_filled(expert_and_slot.second);
+        }
+        pending.clear();
+    };
+
     for (size_t i = 0; i < experts.size(); i++) {
         const uint32_t expert = experts[i];
         auto it = expert_to_slot.find(expert);
@@ -151,12 +238,19 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
 
         // Check if we would exceed capacity
         if (expert_to_slot.size() >= _capacity) {
+            flush_pending();
+            if (tracing) {
+                moe_otd::trace_expert_lookup(this, true, traced);
+            }
             return std::nullopt;
         }
 
         const auto item = _cache->get_lru_item(expert);
         const auto slot = item.first;
 
+        if (tracing) {
+            traced.emplace_back(expert, !item.second);
+        }
         if (item.second) {
             if (perf) {
                 perf->gpu_hits.fetch_add(1, std::memory_order_relaxed);
@@ -165,14 +259,17 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
             if (perf) {
                 perf->gpu_misses.fetch_add(1, std::memory_order_relaxed);
             }
-            load(expert, slot, inputs, slot_buffers, stream);
-            _cache->set_filled(slot);
+            pending.emplace_back(expert, slot);
         }
 
         expert_to_slot.emplace(expert, slot);
         slots[i] = slot;
     }
 
+    flush_pending();
+    if (tracing) {
+        moe_otd::trace_expert_lookup(this, true, traced);
+    }
     return slots;
 }
 
@@ -182,6 +279,9 @@ size_t OffloadExpertWeightProvider::acquire_one(uint32_t expert, const RoutedWei
 
     const auto item = _cache->get_lru_item(expert);
     const auto slot = item.first;
+    if (moe_otd::expert_trace_enabled()) {
+        moe_otd::trace_expert_lookup(this, false, {{expert, !item.second}});
+    }
 
     if (item.second) {
         if (perf) {

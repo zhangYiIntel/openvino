@@ -872,7 +872,10 @@ public:
         for (size_t i = 0; i < 3; i++) {
             const auto scale_input = static_cast<size_t>(MOE3GemmInputIndex::SCALE_0) + 3 * i;
             if (per_expert(scale_input)) {
-                slots.scale[i] = intermediates[MOE_INTERNAL_BUFFER_OTD_SCALE_SLOTS + i];
+                // A streamed scale is its own slot buffer (the partially uploaded constant), like the weights
+                const auto& offsets = instance.get_typed_desc<moe_3gemm_fused_compressed>()->_otd.weight_bin_offsets;
+                const bool streamed = offsets.size() > 3 + i && offsets[3 + i] != cldnn::moe_3gemm_fused_compressed::no_weight_file_offset;
+                slots.scale[i] = streamed ? instance.input_memory_ptr(scale_input) : intermediates[MOE_INTERNAL_BUFFER_OTD_SCALE_SLOTS + i];
             }
             if (per_expert(scale_input + 1)) {
                 slots.zp[i] = intermediates[MOE_INTERNAL_BUFFER_OTD_ZP_SLOTS + i];
@@ -1834,6 +1837,10 @@ public:
             const auto slots = [&](size_t input) {
                 const auto& input_layout = params.input_layouts[input];
                 if (!is_per_expert(input_layout, expert_num)) {
+                    return BufferDescriptor(layout_unused, false, false);
+                }
+                const auto scale_base = static_cast<size_t>(MOE3GemmInputIndex::SCALE_0);
+                if (input >= scale_base && (input - scale_base) % 3 == 0 && _weight_provider->is_scale_streamed((input - scale_base) / 3)) {
                     return BufferDescriptor(layout_unused, false, false);
                 }
                 return BufferDescriptor(get_slot_layout(input_layout, _weight_provider->resident_capacity(), expert_num), false, false);
