@@ -67,4 +67,16 @@ void fill_packed_batch(cldnn::stream& exec_stream,
                        const std::array<cldnn::memory::ptr, PackLayer::kPieces>& slots,
                        const std::vector<std::pair<size_t, size_t>>& index_and_slot);
 
+/// Whether the slot buffers can be written by the host directly
+bool slots_host_writable(const std::array<cldnn::memory::ptr, PackLayer::kPieces>& slots);
+
+/// fill_packed_batch without the intermediate buffer and the device copies: the six pieces of an expert are read with one vectored read
+/// straight into its slot of the six (host accessible: usm_host / usm_shared) slot buffers.
+/// The host overwrites the slots without ordering against the device queue: the caller must have drained the queue since the kernels that
+/// read the evicted experts were enqueued (every expert acquisition does: it reads the routing back after a finish / blocking copy).
+void fill_packed_batch_into_slots(ParallelWeightReader& pack_reader,
+                                  const PackLayer& layer,
+                                  const std::array<cldnn::memory::ptr, PackLayer::kPieces>& slots,
+                                  const std::vector<std::pair<size_t, size_t>>& index_and_slot);
+
 }  // namespace ov::intel_gpu::ocl::moe_otd

@@ -1311,7 +1311,9 @@ public:
 
     // Weights without a batched GEMV OCL kernel decode through the grouped GEMM path instead
     static MoeGemmImpl select_decode_impl(const RuntimeParams& params, data_types weight_dt) {
-        if (MoE3GemmInt3Gemv::is_supported(params)) {
+        // Debug A/B switch: decode on the grouped GEMM instead of the u3 batched GEMV
+        static const bool disable_int3_gemv = std::getenv("MOE_DISABLE_INT3_GEMV") != nullptr;
+        if (!disable_int3_gemv && MoE3GemmInt3Gemv::is_supported(params)) {
             return MoeGemmImpl::int3_batched_gemv;
         }
         return is_batched_gemv_supported(weight_dt) ? MoeGemmImpl::batched_gemv : select_grouped_gemm_impl(params);

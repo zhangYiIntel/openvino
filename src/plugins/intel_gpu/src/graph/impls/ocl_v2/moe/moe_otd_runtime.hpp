@@ -103,6 +103,18 @@ public:
     /// MOE_OTD_READ_MODE=2 reads with O_DIRECT (Linux, off by default; unaligned slices go through an aligned bounce buffer, failures fall back to buffered).
     void read(char* dst, size_t size, size_t file_offset);
 
+    struct Segment {
+        char* dst;
+        size_t size;
+    };
+    /// Reads the consecutive file range [file_offset, file_offset + sum of the sizes) into the segments in order, with one vectored read.
+    /// With O_DIRECT (Linux; the offset, destinations and sizes must be multiples of 512, otherwise or on a failure it is read buffered)
+    /// the data goes from the device straight to the destinations. Thread-safe like read().
+    void read_scatter(const Segment* segments, size_t count, size_t file_offset);
+    /// Only the O_DIRECT vectored read of read_scatter: false (nothing is read, errno is set) when it does not apply or fails, e.g. with EFAULT
+    /// when a destination cannot be pinned for DMA (the driver-mapped usm_host memory of this iGPU is such memory).
+    bool try_read_scatter_direct(const Segment* segments, size_t count, size_t file_offset);
+
 private:
     void ensure_open() {
         std::call_once(_open_once, [this] {

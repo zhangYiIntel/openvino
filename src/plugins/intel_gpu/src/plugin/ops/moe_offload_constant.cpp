@@ -430,6 +430,9 @@ PartialUploadDesc try_prepare_partial_upload(cldnn::engine& engine,
     const auto slot_type =
         engine.get_device_info().dev_type == cldnn::device_type::integrated_gpu ? cldnn::allocation_type::usm_host : cldnn::allocation_type::usm_device;
     auto allocation_type = engine.supports_allocation(slot_type) ? slot_type : engine.get_preferred_memory_allocation_type();
+    if (const char* into = std::getenv("MOE_OTD_PACK_INTO_SLOT"); into && std::atoi(into) != 0 && engine.supports_allocation(cldnn::allocation_type::usm_host)) {
+        allocation_type = cldnn::allocation_type::usm_host;  // the pack file is read straight into the slots
+    }
     // EXPERIMENT MOE_OTD_SLOT_ALLOC=host|shared overrides the default above
     if (const char* v = std::getenv("MOE_OTD_SLOT_ALLOC")) {
         if (std::string(v) == "host" && engine.supports_allocation(cldnn::allocation_type::usm_host)) {

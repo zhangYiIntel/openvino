@@ -3039,8 +3039,9 @@ TEST_P(moe_3gemm_compressed_gpu_u3, moe_accuracy_test_u3) {
     const auto executed_kernels = moe_inst->get_impl()->get_kernels_dump_info(*moe_inst->get_impl_params()).get_entries();
     // Threshold 0 selects the per-device default, which is at least 2 tokens
     const size_t threshold = param.batched_gemv_threshold != 0 ? param.batched_gemv_threshold : 2;
-    // The batched GEMV takes K of a multiple of 512 values; otherwise decode runs the prefill kernels
-    const bool expect_gemv = param.seq_len <= threshold && param.hidden_size % 512 == 0 && param.inter_size % 512 == 0;
+    // The batched GEMV takes K of a multiple of 32 values (a partial last 512-value step is handled); decode above the
+    // token threshold runs the prefill kernels
+    const bool expect_gemv = param.seq_len <= threshold && param.hidden_size % 32 == 0 && param.inter_size % 32 == 0;
     for (const char* kernel_name : {"moe_3gemm_int3_gemv_gate_up", "moe_3gemm_int3_gemv_down"}) {
         ASSERT_EQ(executed_kernels.find(kernel_name) != std::string::npos, expect_gemv) << kernel_name << ", executed kernels: " << executed_kernels;
     }
@@ -3075,8 +3076,9 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              // decode: batched GEMV, one and several tokens
                              Moe3GemmU3TestParams{1, 512, 512, 8, 2, 128},
                              Moe3GemmU3TestParams{8, 512, 512, 8, 2, 128},
-                             // a few rows per expert, and single-token decode on the int8 GEMMs (K = 576: no batched GEMV)
+                             // a few rows per expert on the int8 GEMMs (above the GEMV token threshold), and the GEMV with K = 576
                              Moe3GemmU3TestParams{4, 512, 512, 8, 2, 128, 1},
+                             Moe3GemmU3TestParams{3, 576, 512, 8, 2, 64, 2},
                              Moe3GemmU3TestParams{1, 576, 512, 8, 2, 64},
                              // prefill: tiled int8 GEMM with one partial tile per expert, and with several tiles
                              Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128},
@@ -3098,10 +3100,10 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              Moe3GemmU3TestParams{1, 512, 512, 8, 2, 128, 32, true, false, false, 0},
                              Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, false, false, 128, 64},
                              Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, true, false, 0},
-                             // at most dq_threshold tokens: OneDNN on f16 activations, for prefill and single-token decode
-                             // (K = 576), and just above it
+                             // at most dq_threshold tokens: OneDNN on f16 activations, for prefill and decode above the GEMV
+                             // token threshold (K = 576), and just above it
                              Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, false, false, UINT64_MAX, UINT64_MAX, 40},
-                             Moe3GemmU3TestParams{1, 576, 512, 8, 2, 64, 32, true, false, false, UINT64_MAX, UINT64_MAX, 1},
+                             Moe3GemmU3TestParams{3, 576, 512, 8, 2, 64, 2, true, false, false, UINT64_MAX, UINT64_MAX, 3},
                              Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, false, false, UINT64_MAX, UINT64_MAX, 39},
                              // prefill with the routing masks and the row tiles built on the GPU: several tiles per expert
                              // and a padded tile list
@@ -3120,6 +3122,12 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              Moe3GemmU3TestParams{1, 512, 512, 8, 2, 128, 32, false},
                              Moe3GemmU3TestParams{8, 512, 512, 8, 2, 64, 32, false},
                              Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, false},
+                             // K of the down projection (inter_size) not a multiple of the 512 values a subgroup covers per
+                             // step: the partial last chunk of the GEMV (the Qwen3.8-Flash-Next shape: group 64, K = 640)
+                             Moe3GemmU3TestParams{1, 512, 640, 8, 2, 64, 32, false},
+                             Moe3GemmU3TestParams{1, 512, 640, 8, 2, 64, 32, true},
+                             Moe3GemmU3TestParams{2, 512, 640, 8, 2, 64, 32, false},
+                             Moe3GemmU3TestParams{1, 512, 640, 8, 2, 128, 32, true}.with_zp(data_types::i8, true),
                              // default threshold (per device)
                              Moe3GemmU3TestParams{2, 512, 512, 8, 2, 128, 0},
                              // model cache; the threshold must survive the import

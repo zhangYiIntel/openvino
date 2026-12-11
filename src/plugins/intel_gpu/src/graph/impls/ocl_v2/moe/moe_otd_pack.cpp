@@ -4,6 +4,8 @@
 
 #include "moe_otd_pack.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +24,7 @@
 namespace ov::intel_gpu::ocl::moe_otd {
 
 namespace {
+std::atomic<int> g_scatter_mode{0};  // 0: try the direct vectored read, 1: it fails on these slots, use the bounce buffer
 constexpr size_t kAlign = 4096;
 size_t align_up(size_t v) {
     return (v + kAlign - 1) / kAlign * kAlign;
@@ -185,6 +188,75 @@ void fill_packed_batch(cldnn::stream& exec_stream,
                 perf->tensor_load_count.fetch_add(PackLayer::kPieces, std::memory_order_relaxed);
             }
         }
+    }
+}
+
+bool slots_host_writable(const std::array<cldnn::memory::ptr, PackLayer::kPieces>& slots) {
+    return std::all_of(slots.begin(), slots.end(), [](const cldnn::memory::ptr& mem) {
+        if (!mem || !mem->buffer_ptr()) {
+            return false;
+        }
+        const auto type = mem->get_allocation_type();
+        return type == cldnn::allocation_type::usm_host || type == cldnn::allocation_type::usm_shared;
+    });
+}
+
+void fill_packed_batch_into_slots(ParallelWeightReader& pack_reader,
+                                  const PackLayer& layer,
+                                  const std::array<cldnn::memory::ptr, PackLayer::kPieces>& slots,
+                                  const std::vector<std::pair<size_t, size_t>>& index_and_slot) {
+    auto* perf = get_perf_counters();
+    std::mutex error_mutex;
+    std::exception_ptr first_error;
+    std::atomic<uint64_t> io_ns{0};
+    auto read_one = [&](size_t j) {
+        try {
+            const size_t expert = index_and_slot[j].first;
+            const size_t slot = index_and_slot[j].second;
+            ParallelWeightReader::Segment segments[PackLayer::kPieces];
+            for (size_t i = 0; i < PackLayer::kPieces; i++) {
+                segments[i] = {static_cast<char*>(slots[i]->buffer_ptr()) + slot * layer.piece_size[i], layer.piece_size[i]};
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            const size_t block_offset = layer.data_offset + expert * layer.block_size;
+            // The pieces are stored one after the other at the start of the block. First try to have the device DMA them straight into the slots;
+            // memory that cannot be pinned (usm_host of the iGPU: EFAULT) switches every later read to an aligned bounce buffer, whose copy
+            // into the slots then runs on the reading thread instead of one device copy per piece on the calling thread.
+            if (g_scatter_mode.load(std::memory_order_relaxed) == 0) {
+                if (pack_reader.try_read_scatter_direct(segments, PackLayer::kPieces, block_offset)) {
+                    io_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                                    std::memory_order_relaxed);
+                    return;
+                }
+                g_scatter_mode.store(1, std::memory_order_relaxed);
+            }
+            thread_local std::vector<uint8_t> bounce;
+            bounce.resize(layer.block_size + kAlign);
+            auto* aligned = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(bounce.data()) + kAlign - 1) / kAlign * kAlign);
+            pack_reader.read(reinterpret_cast<char*>(aligned), layer.block_size, block_offset);
+            for (size_t i = 0; i < PackLayer::kPieces; i++) {
+                std::memcpy(segments[i].dst, aligned + layer.piece_offset[i], segments[i].size);
+            }
+            io_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                            std::memory_order_relaxed);
+        } catch (...) {
+            std::lock_guard<std::mutex> l(error_mutex);
+            if (!first_error) {
+                first_error = std::current_exception();
+            }
+        }
+    };
+    if (index_and_slot.size() > 1) {
+        ov::parallel_for(index_and_slot.size(), read_one);
+    } else if (index_and_slot.size() == 1) {
+        read_one(0);
+    }
+    if (first_error) {
+        std::rethrow_exception(first_error);
+    }
+    if (perf) {
+        perf->disk_io_ns.fetch_add(io_ns.load(), std::memory_order_relaxed);
+        perf->tensor_load_count.fetch_add(PackLayer::kPieces * index_and_slot.size(), std::memory_order_relaxed);
     }
 }
 

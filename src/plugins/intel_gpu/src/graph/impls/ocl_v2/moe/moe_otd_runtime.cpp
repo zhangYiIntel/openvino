@@ -22,6 +22,7 @@
 #endif
 #ifdef __linux__
 #    include <fcntl.h>
+#    include <sys/uio.h>
 #    include <unistd.h>
 #    include <cerrno>
 #endif
@@ -267,6 +268,50 @@ int ParallelWeightReader::open_direct() {
     }
 #endif
     return _direct_fd;
+}
+
+bool ParallelWeightReader::try_read_scatter_direct(const Segment* segments, size_t count, size_t file_offset) {
+    ensure_open();
+#ifdef __linux__
+    if (_force_direct || get_read_mode() == 2) {
+        const int fd = open_direct();
+        constexpr size_t A = 512;
+        bool aligned = fd >= 0 && file_offset % A == 0 && count <= 64;
+        size_t total = 0;
+        for (size_t i = 0; aligned && i < count; i++) {
+            aligned = reinterpret_cast<uintptr_t>(segments[i].dst) % A == 0 && segments[i].size % A == 0;
+            total += segments[i].size;
+        }
+        if (aligned) {
+            struct iovec iov[64];
+            for (size_t i = 0; i < count; i++) {
+                iov[i] = {segments[i].dst, segments[i].size};
+            }
+            const ssize_t n = ::preadv(fd, iov, static_cast<int>(count), static_cast<off_t>(file_offset));
+            if (n == static_cast<ssize_t>(total)) {
+                g_direct_ok.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            const int err = errno;
+            if (g_direct_fail.fetch_add(1, std::memory_order_relaxed) == 0) {
+                std::fprintf(stderr, "[OTD_READ] O_DIRECT preadv failed (n=%zd, errno=%d %s)\n", n, err, std::strerror(err));
+            }
+            errno = err;
+        }
+    }
+#endif
+    return false;
+}
+
+void ParallelWeightReader::read_scatter(const Segment* segments, size_t count, size_t file_offset) {
+    if (try_read_scatter_direct(segments, count, file_offset)) {
+        return;
+    }
+    size_t off = file_offset;
+    for (size_t i = 0; i < count; i++) {
+        read(segments[i].dst, segments[i].size, off);
+        off += segments[i].size;
+    }
 }
 
 void ParallelWeightReader::read(char* dst, size_t size, size_t file_offset) {

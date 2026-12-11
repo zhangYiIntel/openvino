@@ -174,7 +174,16 @@ void OffloadExpertWeightProvider::load_batch(const std::vector<std::pair<size_t,
             for (size_t i = 0; i < pack_slots.size(); i++) {
                 pack_slots[i] = tensors[i].slots;
             }
-            moe_otd::fill_packed_batch(stream, pack->reader(), *_pack, pack_slots, expert_and_slot);
+            // MOE_OTD_PACK_INTO_SLOT=1: one vectored O_DIRECT read per expert, straight into the host accessible slots (no device copies)
+            static const bool into_slot = [] {
+                const char* v = std::getenv("MOE_OTD_PACK_INTO_SLOT");
+                return v && std::atoi(v) != 0;
+            }();
+            if (into_slot && moe_otd::slots_host_writable(pack_slots)) {
+                moe_otd::fill_packed_batch_into_slots(pack->reader(), *_pack, pack_slots, expert_and_slot);
+            } else {
+                moe_otd::fill_packed_batch(stream, pack->reader(), *_pack, pack_slots, expert_and_slot);
+            }
             return;
         }
     }
