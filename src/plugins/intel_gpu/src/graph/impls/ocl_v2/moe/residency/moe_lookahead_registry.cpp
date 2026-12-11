@@ -129,9 +129,9 @@ void LookaheadContext::build_once(cldnn::network& network) {
                 m_layers.push_back(std::move(descriptor));
             }
         }
-        GPU_DEBUG_INFO << "LES: " << m_layer_indices.size() << " MoE layers, " << m_links.size() << " router links" << std::endl;
+        if (std::getenv("MOE_OTD_PERF_LOG")) std::cerr << "LES: " << m_layer_indices.size() << " MoE layers, " << m_links.size() << " router links" << std::endl;
         for (const auto& link : m_links) {
-            GPU_DEBUG_INFO << "LES link " << link.chain.source_moe << " -> " << link.chain.target_moe << " chain=" << static_cast<int>(link.chain.status)
+            if (std::getenv("MOE_OTD_PERF_LOG")) std::cerr << "LES link " << link.chain.source_moe << " -> " << link.chain.target_moe << " chain=" << static_cast<int>(link.chain.status)
                            << " router=" << static_cast<int>(link.status) << " " << link.rejection_reason << std::endl;
         }
         std::optional<LesPredictorModel> predictor_model;
@@ -181,7 +181,7 @@ void LookaheadContext::build_once(cldnn::network& network) {
                 const auto* projection = network.get_primitive(link.projection).get();
                 const auto* impl = projection->get_impl();
                 if (!projection->is_dynamic() && (!impl || !impl->is_onednn())) {
-                    GPU_DEBUG_INFO << "LES: skipping proxy for " << link.projection << " (FC does not use oneDNN)" << std::endl;
+                    if (std::getenv("MOE_OTD_PERF_LOG")) std::cerr << "LES: skipping proxy for " << link.projection << " (FC does not use oneDNN)" << std::endl;
                     continue;
                 }
                 descriptor.router_fc_inst = projection;
@@ -232,7 +232,7 @@ void LookaheadContext::build_once(cldnn::network& network) {
                 auto program = cldnn::program::build_program(network.get_engine(), topology, network.get_config(), true);
                 m_previous_converter = cldnn::network::allocate_network(network.get_stream_ptr(), program, true, true);
             }
-            GPU_DEBUG_INFO << "LES predictor: " << m_predictor->head_count() << " heads, " << m_predictor_layers.size() << " MoE layers mapped, top_k "
+            if (std::getenv("MOE_OTD_PERF_LOG")) std::cerr << "LES predictor: " << m_predictor->head_count() << " heads, " << m_predictor_layers.size() << " MoE layers mapped, top_k "
                            << m_predictor->top_k() << std::endl;
         }
     });
@@ -510,7 +510,7 @@ void LookaheadContext::update_previous(const cldnn::primitive_id& id, const cldn
     const size_t row_bytes = size_t{head->hidden} * sizeof(ov::float16);
     if (layout.data_type != cldnn::data_types::f16 || layout.format != cldnn::format::bfyx || layout.get_linear_size() != layout.count() ||
         layout.count() < head->hidden || layout.count() % head->hidden != 0) {
-        GPU_DEBUG_INFO << "LES predictor: cannot keep the previous-token input of " << id << " for layout " << layout.to_short_string() << std::endl;
+        if (std::getenv("MOE_OTD_PERF_LOG")) std::cerr << "LES predictor: cannot keep the previous-token input of " << id << " for layout " << layout.to_short_string() << std::endl;
         return;
     }
     auto& stream = m_network.get_stream();

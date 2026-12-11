@@ -1,3 +1,5 @@
+#include <iostream>
+#include <cstdlib>
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -23,16 +25,21 @@ bool MoE3GemmInt3Gemv::has_shared_expert(const RuntimeParams& params) {
 
 bool MoE3GemmInt3Gemv::is_supported(const RuntimeParams& params) {
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
+    const bool dbg = std::getenv("MOE_OTD_PERF_LOG") != nullptr;
     if (params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type != ov::element::u3 ||
         params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)).data_type != ov::element::f16) {
+        if (dbg) std::cerr << "[INT3GEMV] unsupported: weight0=" << params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type
+                           << " hidden=" << params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)).data_type << std::endl;
         return false;
     }
     // A shared expert of another precision runs the other weight types' kernels
     const bool shared = has_shared_expert(params);
     if (config.num_shared_expert > 1 || (config.num_shared_expert == 1 && !shared)) {
+        if (dbg) std::cerr << "[INT3GEMV] unsupported: num_shared_expert=" << config.num_shared_expert << " fused_shared=" << shared << std::endl;
         return false;
     }
     if (shared && params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_GATE_WEIGHT)).data_type != ov::element::f16) {
+        if (dbg) std::cerr << "[INT3GEMV] unsupported: shared gate weight dtype=" << params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_GATE_WEIGHT)).data_type << std::endl;
         return false;
     }
     // The kernel takes one group size and zero point kind per projection: gate and up, and the shared expert's
@@ -40,7 +47,9 @@ bool MoE3GemmInt3Gemv::is_supported(const RuntimeParams& params) {
     for (size_t matrix = 0; matrix < 3; ++matrix) {
         const auto ref = get_int3_matrix_desc(params, matrix == 2 ? 2 : 0, false);
         const auto proj = matrix == 2 ? Projection::DOWN : Projection::GATE_UP;
-        if (ref.k % (SIMD * 32) != 0 || ref.weight_group_size == 0 || ref.weight_group_size % 32 != 0 || ref.n % (SGN * get_nb(params, proj)) != 0) {
+        if (ref.k % 32 != 0 || ref.weight_group_size == 0 || ref.weight_group_size % 32 != 0 || ref.n % (SGN * get_nb(params, proj)) != 0) {
+            if (dbg) std::cerr << "[INT3GEMV] unsupported: matrix=" << matrix << " k=" << ref.k << " n=" << ref.n << " group=" << ref.weight_group_size
+                               << " nb=" << get_nb(params, proj) << std::endl;
             return false;
         }
         for (bool is_shared : {false, true}) {
@@ -48,10 +57,12 @@ bool MoE3GemmInt3Gemv::is_supported(const RuntimeParams& params) {
                 continue;
             }
             if (!same_int3_layout(get_int3_matrix_desc(params, matrix, is_shared), ref)) {
+                if (dbg) std::cerr << "[INT3GEMV] unsupported: layout mismatch matrix=" << matrix << " shared=" << is_shared << std::endl;
                 return false;
             }
         }
     }
+    if (dbg) std::cerr << "[INT3GEMV] supported" << std::endl;
     return true;
 }
 
@@ -74,6 +85,10 @@ size_t MoE3GemmInt3Gemv::get_nb(const RuntimeParams& params, Projection proj) {
 // crossover drops with the EU count (6 tokens on LNL 258V with 64 EUs, about 2 on PTL 386H with 96 EUs), while a
 // discrete GPU stays on the GEMV much longer (about 16 tokens on BMG B570).
 size_t MoE3GemmInt3Gemv::get_default_threshold(const RuntimeParams& params) {
+    // Experiment: MOE_INT3_GEMV_THRESHOLD=N overrides the decode token threshold of the u3 GEMV (0 keeps the grouped GEMM)
+    if (const char* forced = std::getenv("MOE_INT3_GEMV_THRESHOLD")) {
+        return static_cast<size_t>(std::atol(forced));
+    }
     const auto& info = params.get_device_info();
     if (info.dev_type == cldnn::device_type::discrete_gpu) {
         return 16;
@@ -86,6 +101,7 @@ JitConstants MoE3GemmInt3Gemv::get_jit_constants(const RuntimeParams& params) co
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
     const auto desc = get_int3_matrix_desc(params, m_proj == Projection::DOWN ? 2 : 0, false);
     jit.make("GEMV_DOWN", m_proj == Projection::DOWN ? 1 : 0);
+    jit.make("LES_PAIR_MASK", m_pair_mask ? 1 : 0);
     jit.make("K_SIZE", desc.k);
     jit.make("N_SIZE", desc.n);
     jit.make("WEI_GROUP_SIZE", desc.weight_group_size);

@@ -31,8 +31,11 @@
 #define CHUNKS_K      (K_SIZE / K_CHUNK)
 #define W_GROUPS_K    (K_SIZE / WEI_GROUP_SIZE)
 #define CHUNK         (SIMD * K_CHUNK)
-#define NCHUNK        (K_SIZE / CHUNK)
-#if (K_SIZE % CHUNK) != 0 || (WEI_GROUP_SIZE % K_CHUNK) != 0 || (N_SIZE % (SGN * NB)) != 0
+#define NCHUNK_FULL   (K_SIZE / CHUNK)
+// K need not be a multiple of CHUNK: the last, partial chunk has TAIL_GRANULES granules, one per lane of the first lanes
+#define TAIL_GRANULES ((K_SIZE % CHUNK) / K_CHUNK)
+#define NCHUNK        (NCHUNK_FULL + (TAIL_GRANULES > 0 ? 1 : 0))
+#if (K_SIZE % K_CHUNK) != 0 || (WEI_GROUP_SIZE % K_CHUNK) != 0 || (N_SIZE % (SGN * NB)) != 0
 #   error "moe_3gemm_int3.cl - invalid GEMV configuration"
 #endif
 #if GEMV_DOWN
@@ -69,6 +72,9 @@ REQD_SUB_GROUP_SIZE(SIMD)
 __attribute__((reqd_work_group_size(SIMD, SGN, 1)))
 KERNEL(moe_int3_gemv)(
     const __global int* expert_list,        // [tokens, MAX_TOPK]
+#if LES_PAIR_MASK
+    const __global int* pair_mask,          // [tokens * EXPERTS_PER_TOKEN]: pairs with a zero are skipped
+#endif
     const __global uint* weights0,          // [E, N, K] u3: down, or gate
     const __global half* scale0,            // [E, W_GROUPS_K, N]
 #if HAS_ZP
@@ -111,6 +117,10 @@ KERNEL(moe_int3_gemv)(
     const uint blocks = N_SIZE / (SGN * NB);
     const uint pair = (uint)get_group_id(2) / blocks;
     const uint block = (uint)get_group_id(2) % blocks;
+#if LES_PAIR_MASK
+    if (!pair_mask[pair])
+        return;
+#endif
     const uint n0 = (block * SGN + sg) * NB;
     const uint token = pair / EXPERTS_PER_TOKEN;
     const uint slot = pair % EXPERTS_PER_TOKEN;
@@ -184,6 +194,9 @@ KERNEL(moe_int3_gemv)(
 
     unroll_for (uint c = 0; c < NCHUNK; ++c) {
         const uint gi = c * SIMD + lane;
+        // Lanes past the last granule of the partial chunk neither load nor accumulate
+        const bool active = (c < NCHUNK_FULL) || (lane < TAIL_GRANULES);
+        if (active) {
         const uint wg = gi * K_CHUNK / WEI_GROUP_SIZE;
         half a[K_CHUNK];
         unroll_for (uint j = 0; j < K_CHUNK; j += 8) {
@@ -210,6 +223,7 @@ KERNEL(moe_int3_gemv)(
 #endif
                 acc[m][j] = fma(d, (float)sm[m][sidx], acc[m][j]);
             }
+        }
         }
     }
 
@@ -241,5 +255,7 @@ KERNEL(moe_int3_gemv)(
 #undef W_GROUPS_K
 #undef CHUNK
 #undef NCHUNK
+#undef NCHUNK_FULL
+#undef TAIL_GRANULES
 #undef MATS
 #undef EXPERTS_PER_TOKEN

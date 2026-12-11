@@ -21,7 +21,11 @@ public:
     static constexpr size_t SGN = 8;
     static constexpr size_t SIMD = 16;
 
-    explicit MoE3GemmInt3Gemv(Projection proj) : KernelGenerator("moe_3gemm_int3", proj == Projection::DOWN ? "gemv_down" : "gemv_gate_up"), m_proj(proj) {}
+    // pair_mask: the kernel takes a per-(token, slot) mask after the expert list and skips the pairs with a zero (LES waves)
+    explicit MoE3GemmInt3Gemv(Projection proj, bool pair_mask = false)
+        : KernelGenerator("moe_3gemm_int3", proj == Projection::DOWN ? "gemv_down" : "gemv_gate_up"),
+          m_proj(proj),
+          m_pair_mask(pair_mask) {}
 
     // Whether the kernels support this MoE: u3 weights, f16 activations and scales, a u8/i8 zero point that is scalar
     // or shaped like the scales (or none), K a multiple of 512 and weight groups a multiple of 32 values. A shared
@@ -36,6 +40,7 @@ public:
 
 protected:
     Projection m_proj;
+    bool m_pair_mask = false;
 
     // Whether the shared expert is fused into the kernels, as an extra slot per token
     static bool has_shared_expert(const RuntimeParams& params);

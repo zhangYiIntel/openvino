@@ -54,6 +54,8 @@ struct OtdPerfCounters {
     std::atomic<uint64_t> les_proxy_fc_ns{0};
     std::atomic<uint64_t> les_proxy_topk_ns{0};
     std::atomic<uint64_t> les_proxy_submit_ns{0};
+    std::atomic<uint64_t> dbg_acquire_null{0}, dbg_acquire_ok{0}, dbg_not_offloaded{0}, dbg_predict_calls{0}, dbg_predict_true{0}, dbg_batched_gemv{0}, dbg_prefill{0};
+    std::atomic<uint64_t> dbg_impl[8] = {};
     void dump() const;
 };
 
@@ -121,6 +123,13 @@ struct SlicedTensor {
 /// Slices are read from the weights file as stored, or copied on the device from `source`. The file reads are complete on return;
 /// the device copies are not waited for on an in-order queue, where the kernels that read the slots are enqueued after them.
 void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weight_reader, const std::vector<SlicedTensor>& tensors, size_t index, size_t slot);
+
+/// Same as fill_weights_memory for several (expert, slot) pairs. All the file reads are issued concurrently, then the device copies are enqueued.
+void fill_weights_memory_many(cldnn::stream& exec_stream,
+                              ParallelWeightReader& weight_reader,
+                              const std::vector<SlicedTensor>& tensors,
+                              const std::vector<uint32_t>& experts,
+                              const std::vector<size_t>& slots);
 
 struct LookaheadStagingPool {
     struct Chunk {

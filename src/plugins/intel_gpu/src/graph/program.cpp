@@ -678,7 +678,7 @@ std::vector<program::les_router_link> program::get_les_router_links() const {
                 });
             };
                         const bool supported_weights = desc->compressed_weights
-                                                                                             ? weights.data_type == data_types::u4 || weights.data_type == data_types::i4 ||
+                                                                                             ? weights.data_type == data_types::u3 || weights.data_type == data_types::u4 || weights.data_type == data_types::i4 ||
                                                                                                  weights.data_type == data_types::u8 || weights.data_type == data_types::i8
                                                                                              : weights.data_type == data_types::f16;
                         if (weights.is_dynamic() || !supported_weights ||

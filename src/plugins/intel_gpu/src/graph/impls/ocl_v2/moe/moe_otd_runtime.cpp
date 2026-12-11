@@ -9,9 +9,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <iostream>
+#include <memory>
 #include <mutex>
 
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "openvino/core/parallel.hpp"
 #ifdef OV_GPU_WITH_OCL_RT
 #    include "runtime/ocl/ocl_event.hpp"
 #    include "runtime/ocl/ocl_memory.hpp"
@@ -97,11 +100,19 @@ void OtdPerfCounters::dump() const {
     if (!enabled || std::strcmp(enabled, "1") != 0) {
         return;
     }
+    std::cerr << "[OTD_DBG] acquire_null=" << dbg_acquire_null << " acquire_ok=" << dbg_acquire_ok << " not_offloaded=" << dbg_not_offloaded
+              << " predict_calls=" << dbg_predict_calls << " predict_true=" << dbg_predict_true << " batched_gemv=" << dbg_batched_gemv
+              << " prefill=" << dbg_prefill << std::endl;
+    std::cerr << "[OTD_DBG] impl counts (0=batched_gemv 1=int3_batched_gemv 2=grouped_gemm 3=int3_grouped_gemm 4=per_expert_onednn...):";
+    for (int i = 0; i < 8; ++i) {
+        std::cerr << " " << i << "=" << dbg_impl[i].load();
+    }
+    std::cerr << std::endl;
     const auto hits = gpu_hits.load(std::memory_order_relaxed);
     const auto misses = gpu_misses.load(std::memory_order_relaxed);
     const auto total = hits + misses;
     const auto loads = tensor_load_count.load(std::memory_order_relaxed);
-    GPU_DEBUG_INFO << "[OTD_PERF] gpu_hits=" << hits << ", gpu_misses=" << misses << ", gpu_hit_rate=" << (total > 0 ? 100.0 * hits / total : 0.0) << "%"
+    std::cerr << "[OTD_PERF] gpu_hits=" << hits << ", gpu_misses=" << misses << ", gpu_hit_rate=" << (total > 0 ? 100.0 * hits / total : 0.0) << "%"
                    << ", tensor_loads=" << loads << ", avg_disk_io_us=" << (loads > 0 ? disk_io_ns.load(std::memory_order_relaxed) / 1000 / loads : 0)
                    << ", avg_gpu_copy_us=" << (loads > 0 ? gpu_copy_ns.load(std::memory_order_relaxed) / 1000 / loads : 0)
                    << ", total_disk_io_ms=" << disk_io_ns.load(std::memory_order_relaxed) / 1000000
@@ -177,6 +188,64 @@ void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weigh
                                         std::memory_order_relaxed);
             perf->tensor_load_count.fetch_add(1, std::memory_order_relaxed);
         }
+    }
+}
+
+void fill_weights_memory_many(cldnn::stream& exec_stream,
+                              ParallelWeightReader& weight_reader,
+                              const std::vector<SlicedTensor>& tensors,
+                              const std::vector<uint32_t>& experts,
+                              const std::vector<size_t>& slots) {
+    OPENVINO_ASSERT(experts.size() == slots.size(), "Invalid OTD load plan");
+    auto* perf = get_perf_counters();
+    const bool blocking = exec_stream.get_queue_type() != cldnn::QueueTypes::in_order;
+
+    struct ReadJob {
+        size_t src_offset;
+        size_t bytes;
+        std::unique_ptr<uint8_t[]> payload;
+    };
+    std::vector<ReadJob> jobs;
+    std::vector<int> job_of(experts.size() * tensors.size(), -1);
+    for (size_t pair = 0; pair < experts.size(); ++pair) {
+        for (size_t t = 0; t < tensors.size(); ++t) {
+            const auto& tensor = tensors[t];
+            if (tensor.source) {
+                continue;
+            }
+            const size_t weight_file_size = weight_reader.file_size();
+            const size_t src_offset = tensor.file_offset + (static_cast<size_t>(experts[pair]) * tensor.slice_size);
+            OPENVINO_ASSERT(src_offset <= weight_file_size && tensor.slice_size <= weight_file_size - src_offset,
+                            "Read range out of file: src_offset=", src_offset, ", slice_size=", tensor.slice_size, ", file_size=", weight_file_size,
+                            ", index=", experts[pair]);
+            job_of[pair * tensors.size() + t] = static_cast<int>(jobs.size());
+            jobs.push_back({src_offset, tensor.slice_size, std::unique_ptr<uint8_t[]>(new uint8_t[tensor.slice_size])});
+        }
+    }
+
+    // The positional reads are independent: issue them all at once so that the drive sees a queue deeper than one request
+    const auto t0 = std::chrono::steady_clock::now();
+    ov::parallel_for(jobs.size(), [&](size_t j) {
+        weight_reader.read(reinterpret_cast<char*>(jobs[j].payload.get()), jobs[j].bytes, jobs[j].src_offset);
+    });
+    const auto t1 = std::chrono::steady_clock::now();
+
+    for (size_t pair = 0; pair < experts.size(); ++pair) {
+        for (size_t t = 0; t < tensors.size(); ++t) {
+            const auto& tensor = tensors[t];
+            if (tensor.source) {
+                tensor.slots->copy_from(exec_stream, *tensor.source, experts[pair] * tensor.slice_size, slots[pair] * tensor.slice_size, tensor.slice_size, blocking);
+                continue;
+            }
+            const auto& job = jobs[static_cast<size_t>(job_of[pair * tensors.size() + t])];
+            tensor.slots->copy_from(exec_stream, job.payload.get(), 0, slots[pair] * tensor.slice_size, tensor.slice_size, true);
+        }
+    }
+    if (perf) {
+        const auto t2 = std::chrono::steady_clock::now();
+        perf->disk_io_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()), std::memory_order_relaxed);
+        perf->gpu_copy_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count()), std::memory_order_relaxed);
+        perf->tensor_load_count.fetch_add(jobs.size(), std::memory_order_relaxed);
     }
 }
 

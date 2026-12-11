@@ -221,7 +221,16 @@ std::optional<LRUCache::Partition> LRUCache::partition_3way(const std::vector<ui
 }
 
 size_t LRUCache::speculative_quota(size_t capacity, size_t top_k) {
-    return top_k < capacity ? std::min(top_k, capacity - top_k) : 0;
+    size_t quota = top_k < capacity ? std::min(top_k, capacity - top_k) : 0;
+    // Experiment: MOE_LES_SPEC_QUOTA=N prefetches only the first N predicted experts of a layer
+    static const long cap = [] {
+        const char* value = std::getenv("MOE_LES_SPEC_QUOTA");
+        return value ? std::atol(value) : -1L;
+    }();
+    if (cap >= 0) {
+        quota = std::min(quota, static_cast<size_t>(cap));
+    }
+    return quota;
 }
 
 std::optional<LRUCache::Load> LRUCache::reserve_speculative(uint32_t expert_id,

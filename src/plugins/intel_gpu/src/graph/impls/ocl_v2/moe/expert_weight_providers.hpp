@@ -105,6 +105,11 @@ private:
     // The engine may re-allocate an internal buffer, and then the experts loaded into it are gone
     void reset_cache_if_slots_changed(const RoutedWeightViews& slots);
     void load(uint32_t expert, size_t slot, const RoutedWeightViews& inputs, const RoutedWeightViews& slots, cldnn::stream& stream);
+    void load_many(const std::vector<uint32_t>& experts,
+                   const std::vector<size_t>& slot_ids,
+                   const RoutedWeightViews& inputs,
+                   const RoutedWeightViews& slots,
+                   cldnn::stream& stream);
 
     size_t _capacity = 0;
     cldnn::MOECompressed::Config _config{};
