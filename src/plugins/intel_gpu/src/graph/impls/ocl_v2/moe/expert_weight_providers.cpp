@@ -192,20 +192,10 @@ void OffloadExpertWeightProvider::load_batch(const std::vector<std::pair<size_t,
 
 void OffloadExpertWeightProvider::configure_routed_views(const RoutedWeightViews& inputs, const RoutedWeightViews& slots) {
     reset_cache_if_slots_changed(slots);
-    _load_tensors.clear();
-    for (size_t component = 0; component < 3; ++component) {
-        if (slots.weight[component]) {
-            _load_tensors.push_back(
-                {slots.weight[component], slots.weight[component]->get_layout().bytes_count() / _config.num_expert, nullptr, _weight_bin_offsets[component]});
-        }
-        for (const auto& [destination, source] :
-             {std::pair{slots.scale[component], inputs.scale[component]}, std::pair{slots.zp[component], inputs.zp[component]}}) {
-            if (destination) {
-                OPENVINO_ASSERT(source, "OTD quantization source is not resident");
-                _load_tensors.push_back({destination, source->get_layout().bytes_count() / _config.num_expert, source});
-            }
-        }
-    }
+    // The same slices as the synchronous loads (load_batch): a scale that is streamed (MOE_OTD_PACK / MOE_OTD_STREAM_SCALES) is a view of the weights file
+    // that needs a transposition, and its resident constant is only the physical slot buffer, so it cannot be used as a source (the lookahead workers read
+    // expert * slice_size out of it: wrong scales for experts below the slot count, an out-of-bounds read above it)
+    _load_tensors = make_sliced_tensors(inputs, slots);
 }
 
 std::shared_ptr<IExpertWeightProvider> OffloadExpertWeightProvider::clone() const {

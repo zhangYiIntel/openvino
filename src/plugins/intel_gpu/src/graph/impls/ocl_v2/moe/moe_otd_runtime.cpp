@@ -564,6 +564,7 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
         size_t source;
         size_t destination;
         size_t bytes;
+        const SlicedTensor* tensor;
     };
     OPENVINO_ASSERT(experts.size() == slots.size(), "Invalid LES upload plan");
     std::vector<ReadPlan> plans;
@@ -579,7 +580,18 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
             OPENVINO_ASSERT(base <= file_size && experts[index] < (file_size - base) / bytes, "LES source offset overflow");
             const auto source = base + experts[index] * bytes;
             OPENVINO_ASSERT(slots[index] < memory->size() / bytes, "LES upload outside physical slot buffer");
-            plans.push_back({memory, tensor.source, source, slots[index] * bytes, bytes});
+            plans.push_back({memory, tensor.source, source, slots[index] * bytes, bytes, &tensor});
+            static const bool upload_trace = std::getenv("OV_GPU_LES_UPLOAD_TRACE") != nullptr;
+            static std::atomic<int> traced{0};
+            if (upload_trace && traced.fetch_add(1) < 80) {
+                std::ostringstream message;
+                message << "[LES_UPLOAD] bytes=" << bytes << " transpose_rows=" << tensor.transpose_rows << " has_source=" << (tensor.source ? 1 : 0)
+                        << " file_offset=" << tensor.file_offset << " expert=" << experts[index] << " slot=" << slots[index]
+                        << " dst_alloc=" << static_cast<int>(memory->get_allocation_type()) << " dst_size=" << memory->size()
+                        << " dst_ptr=" << memory->buffer_ptr() << " src_alloc=" << (tensor.source ? static_cast<int>(tensor.source->get_allocation_type()) : -1)
+                        << " src_size=" << (tensor.source ? tensor.source->size() : 0) << '\n';
+                std::cerr << message.str();
+            }
         }
     }
     LookaheadStagingPool local_pool;
@@ -650,6 +662,14 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
                 flush();
                 continue;
             }
+            // A streamed scale is stored [expert, N, groups] and consumed as [expert, groups, N]: read the slice whole and transpose it, as
+            // fill_weights_memory() and the batched loads do
+            std::vector<uint8_t> transposed;
+            if (plan.tensor->transpose_rows != 0) {
+                transposed.resize(plan.bytes);
+                weight_reader.read(reinterpret_cast<char*>(transposed.data()), plan.bytes, plan.source);
+                transpose_slice(transposed, *plan.tensor);
+            }
             for (size_t offset = 0; offset < plan.bytes;) {
                 auto& buffer = staging[cursor++ % staging.size()];
                 if (buffer.upload) {
@@ -666,7 +686,11 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
                 cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::write> payload(buffer.memory, transfer_stream);
                 const auto read_start = les_trace_enabled() ? les_device_time(transfer_stream) : 0;
                 const auto host_read_start = perf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                weight_reader.read(reinterpret_cast<char*>(payload.data()), bytes, plan.source + offset);
+                if (!transposed.empty()) {
+                    std::memcpy(payload.data(), transposed.data() + offset, bytes);
+                } else {
+                    weight_reader.read(reinterpret_cast<char*>(payload.data()), bytes, plan.source + offset);
+                }
                 if (perf) {
                     perf->les_upload_read_ns.fetch_add(
                         static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - host_read_start).count()),

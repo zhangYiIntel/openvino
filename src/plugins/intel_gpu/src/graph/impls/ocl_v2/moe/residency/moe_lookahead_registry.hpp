@@ -64,6 +64,8 @@ public:
     bool prediction_enabled(const cldnn::primitive_id& id, size_t tokens);
     bool has_no_speculative_slots(const cldnn::primitive_id& id) const;
     void record_recall(const cldnn::primitive_id& id, const std::vector<uint32_t>& actual);
+    /// DIAGNOSTIC: recall of the next-layer-router (proxy) prediction for one decode token. Printed with OV_GPU_LES_LOG_STATS=1.
+    void record_proxy_recall(const cldnn::primitive_id& id, const std::vector<uint32_t>& actual);
     void demand_partitioned(const cldnn::primitive_id& id);
     void pause_for_prefill();
     // Program-owned partial OTD weight allocations can belong to only one active LES context.

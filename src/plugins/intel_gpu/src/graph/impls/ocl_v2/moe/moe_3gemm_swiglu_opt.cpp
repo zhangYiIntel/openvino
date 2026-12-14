@@ -2944,19 +2944,93 @@ public:
 
     // Batched GEMV path of u3 weights (moe_3gemm_int3.cl): gate/up GEMV with the gate activation fused, down GEMV
     // scaled by the routing weight, then the per-token reduction. The shared expert is one more slot per token.
+    // DIAGNOSTIC (OV_GPU_LES_INT3_PROBE=1): run the LES predictor on the u3 GEMV decode path and record its recall
+    // (OV_GPU_LES_PREDICT_COMPARE=1, printed with OV_GPU_LES_LOG_STATS=1). No prefetch, no wave splitting.
+    static bool les_int3_probe_enabled() {
+        static const bool enabled = std::getenv("OV_GPU_LES_INT3_PROBE") != nullptr;
+        return enabled;
+    }
+    // DIAGNOSTIC (OV_GPU_LES_INT3_PREFETCH=1, needs the probe): the protocol of the non-split LES path of exec_batched_gemv() on the u3 GEMV path.
+    // Before the demand: wait for the prefetch in flight; after it: submit the prefetch of the next layer. No masked kernels, no wave splitting.
+    static bool les_int3_prefetch_enabled() {
+        static const bool enabled = std::getenv("OV_GPU_LES_INT3_PREFETCH") != nullptr;
+        return enabled;
+    }
+
     cldnn::event::ptr exec_int3_batched_gemv(const std::vector<cldnn::event::ptr>& events,
                                              typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
                                              scratch_buffers& scratch,
-                                             size_t token_num) {
+                                             size_t token_num,
+                                             bool predict = false) {
         auto& stream = instance.get_network().get_stream();
         const auto& config = instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config;
         _hidden_size = static_cast<int>(config.hidden_size);
         _intermediate_size = static_cast<int>(config.inter_size);
+#    ifdef OV_GPU_WITH_OCL_RT
+        using les_clock = std::chrono::steady_clock;
+        static les_clock::time_point previous_entry{};
+        static uint64_t acc_predict = 0, acc_drain = 0, acc_ids = 0, acc_submit = 0, acc_cycle = 0, acc_calls = 0;
+        const bool les_timing = predict && _lookahead && token_num == 1 && les_int3_probe_enabled();
+        const auto ns = [](les_clock::duration d) {
+            return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+        };
+        const auto t0 = les_clock::now();
+        if (les_timing) {
+            if (previous_entry != les_clock::time_point{}) {
+                acc_cycle += ns(t0 - previous_entry);
+            }
+            previous_entry = t0;
+        }
+        les_clock::time_point t1 = t0, t2 = t0;
+        if (predict && _lookahead) {
+            static bool announced = false;
+            if (!announced) {
+                announced = true;
+                std::cerr << "[LES_PROBE] LES prediction runs on the u3 GEMV decode path (no prefetch)\n";
+            }
+            enqueue_lookahead_prediction(events, instance, token_num);
+            t1 = les_clock::now();
+            if (les_int3_prefetch_enabled() && token_num == 1 && _les_owner != nullptr && _weight_provider->is_offloaded() &&
+                _weight_provider->resident_capacity() > 0) {
+                _lookahead->demand_partitioned(instance.id());
+                _lookahead->prefetcher().drain();
+            }
+            t2 = les_clock::now();
+            if (token_num == 1 && moe_otd::les_prediction_compare_enabled() && !_lookahead->has_no_speculative_slots(instance.id())) {
+                std::vector<uint32_t> routed(token_num * static_cast<size_t>(config.top_k));
+                stream.wait_for_events(events);
+                scratch.topk_id->copy_to(stream, routed.data(), 0, 0, routed.size() * sizeof(uint32_t), true);
+                _lookahead->record_proxy_recall(instance.id(), routed);
+            }
+        }
+#    endif
 
         auto expert_ids = get_batched_gemv_expert_ids(stream, instance, scratch, token_num);
         if (!expert_ids) {
             return exec_batched_gemv_fallback(events, stream, instance, scratch, token_num);
         }
+#    ifdef OV_GPU_WITH_OCL_RT
+        const auto t3 = les_clock::now();
+        if (predict && _lookahead && les_int3_prefetch_enabled() && token_num == 1 && _les_owner != nullptr && _weight_provider->is_offloaded() &&
+            _weight_provider->resident_capacity() > 0) {
+            _lookahead->prefetch(&instance);
+        }
+        if (les_timing) {
+            const auto t4 = les_clock::now();
+            acc_predict += ns(t1 - t0);
+            acc_drain += ns(t2 - t1);
+            acc_ids += ns(t3 - t2);
+            acc_submit += ns(t4 - t3);
+            if (++acc_calls % 2048 == 0) {
+                const double per_call = 1.0 / (1e3 * static_cast<double>(2048));   // ns -> us per call
+                std::ostringstream message;
+                message << "[LES_INT3_TIMING] per MoE-layer call (us), last 2048 calls: predict=" << acc_predict * per_call << " drain=" << acc_drain * per_call
+                        << " demand_ids=" << acc_ids * per_call << " submit=" << acc_submit * per_call << " layer_cycle=" << acc_cycle * per_call << '\n';
+                std::cerr << message.str();
+                acc_predict = acc_drain = acc_ids = acc_submit = acc_cycle = 0;
+            }
+        }
+#    endif
         GPU_DEBUG_TRACE_DETAIL << "\nexec_int3_batched_gemv(): token_num=" << token_num << ", max_topk=" << config.top_k
                                << ", has_shared=" << _has_shared_expert << ", shared_gemv=" << static_cast<int>(shared_gemv) << std::endl;
 
@@ -4056,7 +4130,9 @@ public:
         const MoeGemmImpl impl = select_impl(token_num);
 #    ifdef OV_GPU_WITH_OCL_RT
         const bool predict =
-            _lookahead && !instance.get_network().is_moe_prefill() && impl == MoeGemmImpl::batched_gemv && _lookahead->prediction_enabled(ins.id(), token_num);
+            _lookahead && !instance.get_network().is_moe_prefill() &&
+            (impl == MoeGemmImpl::batched_gemv || (impl == MoeGemmImpl::int3_batched_gemv && les_int3_probe_enabled())) &&
+            _lookahead->prediction_enabled(ins.id(), token_num);
         if (_lookahead && !predict && !instance.get_network().is_moe_prefill()) {
             _lookahead->pause_for_prefill();
         }
@@ -4067,7 +4143,7 @@ public:
             return exec_batched_gemv(events, instance, scratch, token_num, predict);
         }
         if (impl == MoeGemmImpl::int3_batched_gemv) {
-            return exec_int3_batched_gemv(events, instance, scratch, token_num);
+            return exec_int3_batched_gemv(events, instance, scratch, token_num, predict);
         }
 
         auto final_hidden_states_mem_ptr = instance.output_memory_ptr(0);

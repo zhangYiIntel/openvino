@@ -496,6 +496,41 @@ void LookaheadContext::record_recall(const cldnn::primitive_id& id, const std::v
     }
 }
 
+void LookaheadContext::record_proxy_recall(const cldnn::primitive_id& id, const std::vector<uint32_t>& actual) {
+    const auto layer = m_layer_indices.find(id);
+    const auto prediction = m_predictions.find(id);
+    if (layer == m_layer_indices.end() || prediction == m_predictions.end() || prediction->second.epoch != m_epoch ||
+        !prediction->second.cpu_indices || !prediction->second.prediction_ready || actual.empty()) {
+        return;
+    }
+    prediction->second.prediction_ready->wait();
+    const auto& predicted = *prediction->second.cpu_indices;
+    if (predicted.empty()) {
+        return;
+    }
+    auto& recall = m_recall[layer->second];
+    recall.selections += actual.size();
+    for (const auto expert : actual) {
+        if (std::find(predicted.begin(), predicted.end(), expert) != predicted.end()) {
+            ++recall.matched;
+        }
+    }
+    static const bool pred_trace = std::getenv("OV_GPU_LES_PRED_TRACE") != nullptr;
+    if (pred_trace) {
+        std::ostringstream line;
+        line << "LES_PRED layer=" << layer->second << " predicted=";
+        for (const auto expert : predicted) {
+            line << expert << ',';
+        }
+        line << " actual=";
+        for (const auto expert : actual) {
+            line << expert << ',';
+        }
+        line << '\n';
+        std::cerr << line.str();
+    }
+}
+
 LesPredictor::Head* LookaheadContext::predictor_head(const cldnn::primitive_id& id) {
     const auto layer = m_predictor_layers.find(id);
     return m_predictor && layer != m_predictor_layers.end() ? m_predictor->find(layer->second) : nullptr;
@@ -563,6 +598,19 @@ std::shared_ptr<LookaheadContext> LookaheadRegistry::acquire(cldnn::network& net
     const auto& config = network.get_config();
     if (!config.get_moe_lookahead_prefetch() || config.get_offload_ratio() == 0 || network.get_id() == 0) {
         return {};
+    }
+    // The upload of the lookahead workers (fill_weights_memory_async) has no transposition of streamed scales and no pack reader:
+    // with MOE_OTD_PACK / MOE_OTD_STREAM_SCALES the workers crashed in the driver's memcpy of a 51200-byte scale slice.
+    {
+        const char* stream_scales = std::getenv("MOE_OTD_STREAM_SCALES");
+        const char* pack = std::getenv("MOE_OTD_PACK");
+        if (((stream_scales && std::atoi(stream_scales) != 0) || (pack && *pack)) && !std::getenv("OV_GPU_LES_ALLOW_STREAMED_SCALES")) {
+            static std::once_flag warned;
+            std::call_once(warned, [] {
+                std::cerr << "[LES] disabled: streamed expert scales (MOE_OTD_PACK / MOE_OTD_STREAM_SCALES) are not supported by the lookahead upload\n";
+            });
+            return {};
+        }
     }
     if (network.get_engine().type() != cldnn::engine_types::ocl) {
         OPENVINO_THROW("LES lookahead prefetch requires the OpenCL runtime");
