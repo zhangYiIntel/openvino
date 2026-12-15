@@ -282,6 +282,69 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
     return slots;
 }
 
+std::optional<IExpertWeightProvider::DeferredLease> OffloadExpertWeightProvider::acquire_deferred(const std::vector<uint32_t>& experts,
+                                                                                                   const RoutedWeightViews& inputs,
+                                                                                                   const RoutedWeightViews& slot_buffers,
+                                                                                                   cldnn::stream& stream) {
+    configure_routed_views(inputs, slot_buffers);
+    std::unordered_map<uint32_t, size_t> expert_to_slot;
+    expert_to_slot.reserve(experts.size());
+    DeferredLease lease;
+    lease.slots.resize(experts.size());
+    auto* perf = moe_otd::get_perf_counters();
+    std::vector<std::pair<uint32_t, bool>> traced;
+    const bool tracing = moe_otd::expert_trace_enabled();
+    for (size_t i = 0; i < experts.size(); i++) {
+        const uint32_t expert = experts[i];
+        const auto it = expert_to_slot.find(expert);
+        if (it != expert_to_slot.end()) {
+            lease.slots[i] = it->second;
+            continue;
+        }
+        if (expert_to_slot.size() >= _capacity) {
+            complete_deferred(lease.pending, inputs, slot_buffers, stream);
+            if (tracing) {
+                moe_otd::trace_expert_lookup(this, true, traced);
+            }
+            return std::nullopt;
+        }
+        const auto item = _cache->get_lru_item(expert);
+        const auto slot = item.first;
+        if (tracing) {
+            traced.emplace_back(expert, !item.second);
+        }
+        if (item.second) {
+            if (perf) {
+                perf->gpu_hits.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else {
+            if (perf) {
+                perf->gpu_misses.fetch_add(1, std::memory_order_relaxed);
+            }
+            lease.pending.emplace_back(expert, slot);
+        }
+        expert_to_slot.emplace(expert, slot);
+        lease.slots[i] = slot;
+    }
+    if (tracing) {
+        moe_otd::trace_expert_lookup(this, true, traced);
+    }
+    return lease;
+}
+
+void OffloadExpertWeightProvider::complete_deferred(const std::vector<std::pair<size_t, size_t>>& pending,
+                                                    const RoutedWeightViews& inputs,
+                                                    const RoutedWeightViews& slot_buffers,
+                                                    cldnn::stream& stream) {
+    if (pending.empty()) {
+        return;
+    }
+    load_batch(pending, inputs, slot_buffers, stream);
+    for (const auto& expert_and_slot : pending) {
+        _cache->set_filled(expert_and_slot.second);
+    }
+}
+
 size_t OffloadExpertWeightProvider::acquire_one(uint32_t expert, const RoutedWeightViews& inputs, const RoutedWeightViews& slots, cldnn::stream& stream) {
     configure_routed_views(inputs, slots);
     auto* perf = moe_otd::get_perf_counters();

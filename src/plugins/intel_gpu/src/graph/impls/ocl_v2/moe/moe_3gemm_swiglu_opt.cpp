@@ -884,6 +884,9 @@ public:
     // u3 decode on the moe_3gemm_int3 batched GEMV
     Stage::Ptr int3_gemv_gate_up = make_stage<MoE3GemmInt3Gemv>(MoE3GemmInt3Gemv::Projection::GATE_UP);
     Stage::Ptr int3_gemv_down = make_stage<MoE3GemmInt3Gemv>(MoE3GemmInt3Gemv::Projection::DOWN);
+    // OV_GPU_MOE_SPLIT_DEMAND: the same kernels with a pair mask, for the two dispatches of the split demand load
+    Stage::Ptr int3_gemv_gate_up_masked = make_stage<MoE3GemmInt3Gemv>(MoE3GemmInt3Gemv::Projection::GATE_UP, /*shared_params=*/false, /*pair_mask=*/true);
+    Stage::Ptr int3_gemv_down_masked = make_stage<MoE3GemmInt3Gemv>(MoE3GemmInt3Gemv::Projection::DOWN, /*shared_params=*/false, /*pair_mask=*/true);
     Stage::Ptr int3_gemv_gate_up_shared = make_stage<MoE3GemmInt3Gemv>(MoE3GemmInt3Gemv::Projection::GATE_UP, /*shared_params=*/true);
     Stage::Ptr int3_gemv_down_shared = make_stage<MoE3GemmInt3Gemv>(MoE3GemmInt3Gemv::Projection::DOWN, /*shared_params=*/true);
     // Dynamic quantization of the grouped GEMM path activations, and the u3 expert GEMMs on them
@@ -970,6 +973,9 @@ public:
     // OTD slot ids read by kernels that are still in flight when execute() returns,
     // so the buffer must outlive the per-call scratch_buffers.
     memory::ptr _expert_index_buffer;
+    // Pair masks of the split demand load (resident experts, experts that had to be loaded), read by kernels still in flight like _expert_index_buffer
+    memory::ptr _split_mask_resident;
+    memory::ptr _split_mask_missing;
 #    ifdef OV_GPU_WITH_OCL_RT
     moe::LookaheadContext* _les_owner = nullptr;
     struct LesDecodeMetadata {
@@ -1565,6 +1571,10 @@ public:
             } else {
                 add_stage(int3_gemv_gate_up, routed_params);
                 add_stage(int3_gemv_down, routed_params);
+                if (cur_moe->_otd.lru_expert_num > 0 && int3_split_demand_enabled()) {
+                    add_stage(int3_gemv_gate_up_masked, routed_params);
+                    add_stage(int3_gemv_down_masked, routed_params);
+                }
             }
             const bool shared_own_gemv = shared_gemv == SharedGemv::batched_gemv || shared_gemv == SharedGemv::int3_gemv;
             add_stage(shared_own_gemv ? mlp_reduce_shared_input : mlp_reduce, routed_params);
@@ -2944,6 +2954,66 @@ public:
 
     // Batched GEMV path of u3 weights (moe_3gemm_int3.cl): gate/up GEMV with the gate activation fused, down GEMV
     // scaled by the routing weight, then the per-token reduction. The shared expert is one more slot per token.
+    // OV_GPU_MOE_SPLIT_DEMAND=1: on the u3 GEMV decode path of an offloaded MoE, the experts that are already resident run while the missing ones are
+    // read, instead of the GPU waiting for all the loads (ported from the 4-bit LES passes: masked kernels, resident pairs first, loaded pairs after).
+    static bool int3_split_demand_enabled() {
+        static const bool enabled = std::getenv("OV_GPU_MOE_SPLIT_DEMAND") != nullptr;
+        return enabled;
+    }
+
+    // The lookup of the split path: assigns the slots, leaves the loads of the misses in `pending`, and prepares the two pair masks. nullptr = fall back.
+    memory::ptr acquire_split_demand(cldnn::stream& stream,
+                                     typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
+                                     scratch_buffers& scratch,
+                                     size_t pairs,
+                                     std::vector<std::pair<size_t, size_t>>& pending) {
+        const size_t topk_count = instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config.top_k;  // one token
+        stream.finish();
+        std::vector<uint32_t> expert_ids(topk_count);
+        scratch.topk_id->copy_to(stream, expert_ids.data(), 0, 0, topk_count * sizeof(uint32_t), true);
+        auto lease = _weight_provider->acquire_deferred(expert_ids, get_routed_inputs(instance), get_slot_views(instance), stream);
+        if (!lease) {
+            if (auto* perf = moe_otd::get_perf_counters()) {
+                perf->batched_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            }
+            return nullptr;
+        }
+        auto& engine = instance.get_network().get_engine();
+        const auto allocate_host = [&](memory::ptr& buffer, size_t bytes) {
+            if (!buffer || buffer->size() < bytes) {
+                auto layout = cldnn::layout({1, 1, 1, static_cast<ov::Dimension::value_type>(bytes)}, ov::element::i8, cldnn::format::bfyx);
+                buffer = engine.allocate_memory(layout, allocation_type::usm_host, false);
+            }
+        };
+        const size_t topk_bytes = topk_count * sizeof(uint32_t);
+        allocate_host(_expert_index_buffer, topk_bytes);
+        std::vector<uint32_t> slots_u32(lease->slots.size());
+        for (size_t i = 0; i < slots_u32.size(); ++i) {
+            slots_u32[i] = static_cast<uint32_t>(lease->slots[i]);
+        }
+        _expert_index_buffer->copy_from(stream, slots_u32.data(), 0, 0, topk_bytes, true);
+        scratch._expert_index_buffer = _expert_index_buffer;
+
+        // The shared expert in the routed slots (pair index top_k) is resident: it goes with the first dispatch
+        std::vector<int32_t> resident(pairs, 1), missing(pairs, 0);
+        for (const auto& [expert, slot] : lease->pending) {
+            for (size_t i = 0; i < topk_count; ++i) {
+                if (expert_ids[i] == expert) {
+                    resident[i] = 0;
+                    missing[i] = 1;
+                }
+            }
+        }
+        const size_t mask_bytes = pairs * sizeof(int32_t);
+        allocate_host(_split_mask_resident, mask_bytes);
+        allocate_host(_split_mask_missing, mask_bytes);
+        _split_mask_resident->copy_from(stream, resident.data(), 0, 0, mask_bytes, true);
+        _split_mask_missing->copy_from(stream, missing.data(), 0, 0, mask_bytes, true);
+        pending = std::move(lease->pending);
+        set_otd_weight_pointers(instance, scratch);
+        return _expert_index_buffer;
+    }
+
     cldnn::event::ptr exec_int3_batched_gemv(const std::vector<cldnn::event::ptr>& events,
                                              typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
                                              scratch_buffers& scratch,
@@ -2953,27 +3023,30 @@ public:
         _hidden_size = static_cast<int>(config.hidden_size);
         _intermediate_size = static_cast<int>(config.inter_size);
 
-        auto expert_ids = get_batched_gemv_expert_ids(stream, instance, scratch, token_num);
+        // The shared expert is one more slot per token if it has the routed u3 layout, otherwise it runs elsewhere
+        const bool shared_in_routed = _has_shared_expert && shared_gemv == SharedGemv::routed;
+        const size_t pairs = token_num * (config.top_k + (shared_in_routed ? 1 : 0));
+        std::vector<std::pair<size_t, size_t>> pending;
+        const bool split = int3_split_demand_enabled() && token_num == 1 && _weight_provider->is_offloaded() && _weight_provider->supports_deferred_loads() &&
+                           int3_gemv_gate_up_masked->kernel != nullptr && int3_gemv_down_masked->kernel != nullptr;
+        auto expert_ids = split ? acquire_split_demand(stream, instance, scratch, pairs, pending) : get_batched_gemv_expert_ids(stream, instance, scratch, token_num);
         if (!expert_ids) {
             return exec_batched_gemv_fallback(events, stream, instance, scratch, token_num);
         }
         GPU_DEBUG_TRACE_DETAIL << "\nexec_int3_batched_gemv(): token_num=" << token_num << ", max_topk=" << config.top_k
-                               << ", has_shared=" << _has_shared_expert << ", shared_gemv=" << static_cast<int>(shared_gemv) << std::endl;
+                               << ", has_shared=" << _has_shared_expert << ", shared_gemv=" << static_cast<int>(shared_gemv) << ", split_demand=" << split << std::endl;
 
         const auto& wei = scratch.moe_fusion_wei_addr;
-        // The shared expert is one more slot per token if it has the routed u3 layout, otherwise it runs elsewhere
-        const bool shared_in_routed = _has_shared_expert && shared_gemv == SharedGemv::routed;
-        const size_t pairs = token_num * (config.top_k + (shared_in_routed ? 1 : 0));
         using Projection = MoE3GemmInt3Gemv::Projection;
         constexpr size_t simd = MoE3GemmInt3Gemv::SIMD;
         constexpr size_t sgn = MoE3GemmInt3Gemv::SGN;
-        const auto gemv = [&](Projection proj, std::vector<memory::ptr> inputs, memory::ptr output, const std::vector<event::ptr>& deps) {
+        const auto gemv = [&](Projection proj, std::vector<memory::ptr> inputs, memory::ptr output, const std::vector<event::ptr>& deps, bool masked) {
             const bool down = proj == Projection::DOWN;
             const size_t n = down ? config.hidden_size : config.inter_size;
             const size_t blocks = n / (sgn * int3_gemv_nbs[static_cast<size_t>(proj)]);
             return execute_stage(deps,
                                  instance,
-                                 down ? *int3_gemv_down : *int3_gemv_gate_up,
+                                 masked ? (down ? *int3_gemv_down_masked : *int3_gemv_gate_up_masked) : (down ? *int3_gemv_down : *int3_gemv_gate_up),
                                  std::move(inputs),
                                  {output},
                                  {simd, sgn, pairs * blocks},
@@ -2992,29 +3065,49 @@ public:
             }
         };
 
-        // scratch.up = act(gate(x)) * up(x) for all (token, expert) pairs
-        std::vector<memory::ptr> gate_up_inputs{expert_ids};
-        add_weights(gate_up_inputs, 0, false);
-        add_weights(gate_up_inputs, 1, false);
-        if (shared_in_routed) {
-            add_weights(gate_up_inputs, 0, true);
-            add_weights(gate_up_inputs, 1, true);
-            gate_up_inputs.insert(gate_up_inputs.end(), {wei.shared_weight[3], scratch.routing_weights});  // shared_gate_out [token_num]
-        }
-        gate_up_inputs.push_back(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)));
-        auto ret_event = gemv(Projection::GATE_UP, gate_up_inputs, scratch.up, events);
+        // Both projections of the pairs that `mask` selects (every pair without a mask):
+        // scratch.up = act(gate(x)) * up(x), then scratch.y = down(scratch.up) * routing_weight
+        const auto enqueue_pairs = [&](const memory::ptr& mask, const std::vector<event::ptr>& deps) {
+            std::vector<memory::ptr> gate_up_inputs{expert_ids};
+            if (mask) {
+                gate_up_inputs.push_back(mask);
+            }
+            add_weights(gate_up_inputs, 0, false);
+            add_weights(gate_up_inputs, 1, false);
+            if (shared_in_routed) {
+                add_weights(gate_up_inputs, 0, true);
+                add_weights(gate_up_inputs, 1, true);
+                gate_up_inputs.insert(gate_up_inputs.end(), {wei.shared_weight[3], scratch.routing_weights});  // shared_gate_out [token_num]
+            }
+            gate_up_inputs.push_back(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)));
+            auto gate_up_event = gemv(Projection::GATE_UP, gate_up_inputs, scratch.up, deps, mask != nullptr);
 
-        // scratch.y = down(scratch.up) * routing_weight for all (token, expert) pairs
-        std::vector<memory::ptr> down_inputs{expert_ids};
-        add_weights(down_inputs, 2, false);
-        if (shared_in_routed) {
-            add_weights(down_inputs, 2, true);
+            std::vector<memory::ptr> down_inputs{expert_ids};
+            if (mask) {
+                down_inputs.push_back(mask);
+            }
+            add_weights(down_inputs, 2, false);
+            if (shared_in_routed) {
+                add_weights(down_inputs, 2, true);
+            }
+            down_inputs.insert(down_inputs.end(), {scratch.up, scratch.topk_weights});
+            if (shared_in_routed) {
+                down_inputs.push_back(scratch.routing_weights);  // shared_gate_in [token_num]
+            }
+            return gemv(Projection::DOWN, down_inputs, scratch.y, {gate_up_event}, mask != nullptr);
+        };
+
+        event::ptr ret_event;
+        if (split && !pending.empty()) {
+            // The resident experts start now; the loads of the missing ones run on the host meanwhile, and their pairs follow once they are in the slots.
+            // The two dispatches write different rows of scratch.up / scratch.y and the reduction sums them in the usual order: the output is unchanged.
+            const auto resident_done = enqueue_pairs(_split_mask_resident, events);
+            stream.flush();
+            _weight_provider->complete_deferred(pending, get_routed_inputs(instance), get_slot_views(instance), stream);
+            ret_event = enqueue_pairs(_split_mask_missing, {resident_done});
+        } else {
+            ret_event = enqueue_pairs(nullptr, events);
         }
-        down_inputs.insert(down_inputs.end(), {scratch.up, scratch.topk_weights});
-        if (shared_in_routed) {
-            down_inputs.push_back(scratch.routing_weights);  // shared_gate_in [token_num]
-        }
-        ret_event = gemv(Projection::DOWN, down_inputs, scratch.y, {ret_event});
 
         return exec_gemv_shared_expert_and_reduce(ret_event, instance, scratch, token_num, expert_ids);
     }

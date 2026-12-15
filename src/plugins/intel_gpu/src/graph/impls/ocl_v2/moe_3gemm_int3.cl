@@ -72,6 +72,9 @@ REQD_SUB_GROUP_SIZE(SIMD)
 __attribute__((reqd_work_group_size(SIMD, SGN, 1)))
 KERNEL(moe_int3_gemv)(
     const __global int* expert_list,        // [tokens, MAX_TOPK]
+#if PAIR_MASK
+    const __global int* pair_mask,          // [tokens * EXPERTS_PER_TOKEN]: a pair with 0 is left to another dispatch
+#endif
     const __global uint* weights0,          // [E, N, K] u3: down, or gate
     const __global half* scale0,            // [E, W_GROUPS_K, N]
 #if HAS_ZP
@@ -117,6 +120,10 @@ KERNEL(moe_int3_gemv)(
     const uint n0 = (block * SGN + sg) * NB;
     const uint token = pair / EXPERTS_PER_TOKEN;
     const uint slot = pair % EXPERTS_PER_TOKEN;
+#if PAIR_MASK
+    if (pair_mask[pair] == 0)
+        return;
+#endif
 #if SHARED_EXPERT
     const bool is_shared = slot == MAX_TOPK;
 #else

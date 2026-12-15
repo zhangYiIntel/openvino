@@ -83,6 +83,7 @@ JitConstants MoE3GemmInt3Gemv::get_jit_constants(const RuntimeParams& params) co
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
     const auto desc = get_int3_matrix_desc(params, m_proj == Projection::DOWN ? 2 : 0, false);
     jit.make("GEMV_DOWN", m_proj == Projection::DOWN ? 1 : 0);
+    jit.make("PAIR_MASK", m_pair_mask ? 1 : 0);
     jit.make("K_SIZE", desc.k);
     jit.make("N_SIZE", desc.n);
     jit.make("WEI_GROUP_SIZE", desc.weight_group_size);

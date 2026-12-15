@@ -24,9 +24,13 @@ public:
 
     // shared_params: compiled with the params of a shared expert compressed otherwise than the routed experts (top_k = 0),
     // the stage of its own dispatch
-    explicit MoE3GemmInt3Gemv(Projection proj, bool shared_params = false)
-        : KernelGenerator("moe_3gemm_int3", std::string(shared_params ? "shared_" : "") + (proj == Projection::DOWN ? "gemv_down" : "gemv_gate_up")),
-          m_proj(proj) {}
+    // pair_mask: the kernel takes a [tokens * slots] mask right after the expert list and skips the pairs whose mask is 0, so that two dispatches
+    // can share the output (the resident experts first, the ones that had to be loaded after)
+    explicit MoE3GemmInt3Gemv(Projection proj, bool shared_params = false, bool pair_mask = false)
+        : KernelGenerator("moe_3gemm_int3",
+                          std::string(shared_params ? "shared_" : "") + (proj == Projection::DOWN ? "gemv_down" : "gemv_gate_up") + (pair_mask ? "_masked" : "")),
+          m_proj(proj),
+          m_pair_mask(pair_mask) {}
 
     // Whether the kernels support this MoE: u3 weights, f16 activations and scales, a u8/i8 zero point that is scalar
     // or shaped like the scales (or none), K a multiple of 512 and weight groups a multiple of 32 values. A shared
@@ -42,6 +46,7 @@ public:
 
 protected:
     Projection m_proj;
+    bool m_pair_mask;
 
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override;
 

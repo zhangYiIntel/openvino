@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
@@ -77,6 +78,27 @@ public:
                                                                     const RoutedWeightViews& inputs,
                                                                     const RoutedWeightViews& slots,
                                                                     cldnn::stream& stream) = 0;
+
+    // The lookup of try_acquire_simultaneous() without the loads: the slots of the requested experts are assigned, and the (expert, slot) pairs that
+    // miss are returned instead of being read. The caller overlaps the reads with the work on the resident experts and then calls complete_deferred().
+    // Returns nullopt when the unique experts exceed resident_capacity(); the pending loads are completed before that, so the cache stays consistent.
+    struct DeferredLease {
+        ExpertSlotLease slots;                           // parallel to the requested experts
+        std::vector<std::pair<size_t, size_t>> pending;  // (expert, slot) of the misses, not loaded yet
+    };
+    virtual bool supports_deferred_loads() const {
+        return false;
+    }
+    virtual std::optional<DeferredLease> acquire_deferred(const std::vector<uint32_t>& /*experts*/,
+                                                          const RoutedWeightViews& /*inputs*/,
+                                                          const RoutedWeightViews& /*slots*/,
+                                                          cldnn::stream& /*stream*/) {
+        return std::nullopt;
+    }
+    virtual void complete_deferred(const std::vector<std::pair<size_t, size_t>>& /*pending*/,
+                                   const RoutedWeightViews& /*inputs*/,
+                                   const RoutedWeightViews& /*slots*/,
+                                   cldnn::stream& /*stream*/) {}
 
     // Acquires a single expert slot. Always succeeds (evicts LRU if needed).
     virtual size_t acquire_one(uint32_t expert, const RoutedWeightViews& inputs, const RoutedWeightViews& slots, cldnn::stream& stream) = 0;

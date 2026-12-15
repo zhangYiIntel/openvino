@@ -89,6 +89,17 @@ public:
                                                             const RoutedWeightViews& slot_buffers,
                                                             cldnn::stream& stream) override;
     size_t acquire_one(uint32_t expert, const RoutedWeightViews& inputs, const RoutedWeightViews& slots, cldnn::stream& stream) override;
+    bool supports_deferred_loads() const override {
+        return true;
+    }
+    std::optional<DeferredLease> acquire_deferred(const std::vector<uint32_t>& experts,
+                                                  const RoutedWeightViews& inputs,
+                                                  const RoutedWeightViews& slot_buffers,
+                                                  cldnn::stream& stream) override;
+    void complete_deferred(const std::vector<std::pair<size_t, size_t>>& pending,
+                           const RoutedWeightViews& inputs,
+                           const RoutedWeightViews& slot_buffers,
+                           cldnn::stream& stream) override;
 
     LRUCache& cache() {
         return *_cache;
