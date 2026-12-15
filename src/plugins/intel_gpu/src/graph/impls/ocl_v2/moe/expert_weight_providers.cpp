@@ -140,6 +140,9 @@ void OffloadExpertWeightProvider::load_batch(const std::vector<std::pair<size_t,
     if (skip_load) {
         return;
     }
+    if (auto* perf = moe_otd::get_perf_counters()) {
+        perf->load_calls.fetch_add(1, std::memory_order_relaxed);
+    }
     const auto tensors = make_sliced_tensors(inputs, slots);
     // Accounts the wall time and the bytes of this call, whichever path loads
     struct LoadTimer {
@@ -207,6 +210,19 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
                                                                                      const RoutedWeightViews& slot_buffers,
                                                                                      cldnn::stream& stream) {
     configure_routed_views(inputs, slot_buffers);
+    // wall time of this whole call (lookup + loads), for the OTD_INFER breakdown
+    struct AcquireTimer {
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~AcquireTimer() {
+            if (auto* perf = moe_otd::get_perf_counters()) {
+                perf->acquire_ns.fetch_add(
+                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                    std::memory_order_relaxed);
+                perf->acquire_calls.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    } acquire_timer;
+
     // Deduplicate to check capacity
     std::unordered_map<uint32_t, size_t> expert_to_slot;
     expert_to_slot.reserve(experts.size());
@@ -237,7 +253,20 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
 
         // Check if we would exceed capacity
         if (expert_to_slot.size() >= _capacity) {
-            flush_pending();
+            // Do not read the misses collected so far: the caller falls back to acquire_one per expert in expert id order, and
+            // that walk evicts most of this pre-pass set (first-seen order) before it reaches it, so those reads were wasted
+            // (~80% of them in a 1K token prefill). The entries stay in the cache marked as not filled, and acquire_one loads
+            // them when it gets to them.
+            // MOE_OTD_PREPASS_FLUSH=1 restores the old behaviour (read them anyway) for A/B measurements.
+            static const bool flush_prepass = [] {
+                const char* v = std::getenv("MOE_OTD_PREPASS_FLUSH");
+                return v && std::atoi(v) != 0;
+            }();
+            if (flush_prepass) {
+                flush_pending();
+            } else {
+                pending.clear();
+            }
             if (tracing) {
                 moe_otd::trace_expert_lookup(this, true, traced);
             }

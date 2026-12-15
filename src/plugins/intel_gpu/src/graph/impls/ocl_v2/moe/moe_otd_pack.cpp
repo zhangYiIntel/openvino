@@ -11,7 +11,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <sstream>
+#include <vector>
 
 #ifdef __linux__
 #    include <fcntl.h>
@@ -166,10 +169,16 @@ void fill_packed_batch(cldnn::stream& exec_stream,
                 }
             }
         };
+        const auto read_start = std::chrono::steady_clock::now();
         if (blocks.size() > 1) {
             ov::parallel_for(blocks.size(), read_one);
         } else {
             read_one(0);
+        }
+        if (perf) {
+            perf->read_wall_ns.fetch_add(
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - read_start).count()),
+                std::memory_order_relaxed);
         }
         if (first_error) {
             std::rethrow_exception(first_error);
@@ -224,8 +233,12 @@ void fill_packed_batch_into_slots(ParallelWeightReader& pack_reader,
             // into the slots then runs on the reading thread instead of one device copy per piece on the calling thread.
             if (g_scatter_mode.load(std::memory_order_relaxed) == 0) {
                 if (pack_reader.try_read_scatter_direct(segments, PackLayer::kPieces, block_offset)) {
-                    io_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
-                                    std::memory_order_relaxed);
+                    const auto read_ns =
+                        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                    io_ns.fetch_add(read_ns, std::memory_order_relaxed);
+                    if (perf) {
+                        perf->add_read_latency_ns(read_ns);
+                    }
                     return;
                 }
                 g_scatter_mode.store(1, std::memory_order_relaxed);
@@ -234,11 +247,17 @@ void fill_packed_batch_into_slots(ParallelWeightReader& pack_reader,
             bounce.resize(layer.block_size + kAlign);
             auto* aligned = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(bounce.data()) + kAlign - 1) / kAlign * kAlign);
             pack_reader.read(reinterpret_cast<char*>(aligned), layer.block_size, block_offset);
+            const auto t_read_end = std::chrono::steady_clock::now();
             for (size_t i = 0; i < PackLayer::kPieces; i++) {
                 std::memcpy(segments[i].dst, aligned + layer.piece_offset[i], segments[i].size);
             }
-            io_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
-                            std::memory_order_relaxed);
+            const auto t_end = std::chrono::steady_clock::now();
+            io_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t0).count()), std::memory_order_relaxed);
+            if (perf) {
+                perf->add_read_latency_ns(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t_read_end - t0).count()));
+                perf->bounce_copy_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_read_end).count()),
+                                               std::memory_order_relaxed);
+            }
         } catch (...) {
             std::lock_guard<std::mutex> l(error_mutex);
             if (!first_error) {
@@ -246,10 +265,16 @@ void fill_packed_batch_into_slots(ParallelWeightReader& pack_reader,
             }
         }
     };
+    const auto read_start = std::chrono::steady_clock::now();
     if (index_and_slot.size() > 1) {
         ov::parallel_for(index_and_slot.size(), read_one);
     } else if (index_and_slot.size() == 1) {
         read_one(0);
+    }
+    if (perf) {
+        perf->read_wall_ns.fetch_add(
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - read_start).count()),
+            std::memory_order_relaxed);
     }
     if (first_error) {
         std::rethrow_exception(first_error);

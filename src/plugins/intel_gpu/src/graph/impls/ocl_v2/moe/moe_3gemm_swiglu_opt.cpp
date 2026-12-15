@@ -3,6 +3,7 @@
 //
 
 // clang-format off
+#include <chrono>
 #include "moe_3gemm_dyn_quan.hpp"
 #include "moe_3gemm_int3_gemm.hpp"
 #include "moe_3gemm_int3_gemv.hpp"
@@ -1110,10 +1111,16 @@ public:
             needs_fallback = false;
             return;
         }
+        const auto sync_start = std::chrono::steady_clock::now();
         stream.finish();
 
         std::vector<uint32_t> expert_ids(topk_count);
         scratch.topk_id->copy_to(stream, expert_ids.data(), 0, 0, topk_count * sizeof(uint32_t), true);
+        if (auto* perf = moe_otd::get_perf_counters()) {
+            perf->sync_ns.fetch_add(
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - sync_start).count()),
+                std::memory_order_relaxed);
+        }
 
         auto lease = _weight_provider->try_acquire_simultaneous(expert_ids, get_routed_inputs(instance), get_slot_views(instance), stream);
         if (!lease) {
@@ -1129,6 +1136,7 @@ public:
             needs_fallback = true;
             return;
         }
+        const auto post_start = std::chrono::steady_clock::now();
 
         // Write remapped slot IDs to GPU buffer
         auto& engine = instance.get_network().get_engine();
@@ -1145,6 +1153,11 @@ public:
         scratch._expert_index_buffer = _expert_index_buffer;
 
         set_otd_weight_pointers(instance, scratch);
+        if (auto* perf = moe_otd::get_perf_counters()) {
+            perf->post_ns.fetch_add(
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - post_start).count()),
+                std::memory_order_relaxed);
+        }
         needs_fallback = false;
     }
 

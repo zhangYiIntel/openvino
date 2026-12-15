@@ -57,6 +57,29 @@ struct OtdPerfCounters {
     std::atomic<uint64_t> les_proxy_fc_ns{0};
     std::atomic<uint64_t> les_proxy_topk_ns{0};
     std::atomic<uint64_t> les_proxy_submit_ns{0};
+    // Breakdown of the decode path of a layer (MOE_OTD_PERF_LOG>=2), all wall time of the calling thread:
+    std::atomic<uint64_t> sync_ns{0};         // stream.finish() + D2H of the topk ids before the lookup (= the GPU work of the previous layer being waited for)
+    std::atomic<uint64_t> acquire_ns{0};      // whole try_acquire_simultaneous (lookup + loads)
+    std::atomic<uint64_t> prep_ns{0};         // building the read tasks / buffers of a load batch
+    std::atomic<uint64_t> read_wall_ns{0};    // the parallel reads of a load batch (wall time of the parallel_for)
+    std::atomic<uint64_t> src_copy_ns{0};     // device copies of the resident sources (scales / zero points), enqueue time
+    std::atomic<uint64_t> post_ns{0};         // expert index upload + pointer setup after the lookup
+    std::atomic<uint64_t> bounce_copy_ns{0};  // thread time of the memcpy from the bounce block into the slots (packed into-slot path)
+    std::atomic<uint64_t> acquire_calls{0};
+    std::atomic<uint64_t> load_calls{0};  // load batches with at least one miss
+    // Latency of one expert-piece read (the pread of a file slice / the preadv of a packed block) in log2(us) buckets: bucket i = [2^i, 2^(i+1)) us
+    static constexpr size_t kLatBuckets = 16;
+    std::atomic<uint64_t> read_lat_hist[kLatBuckets] = {};
+    void add_read_latency_ns(uint64_t ns) {
+        uint64_t us = ns / 1000;
+        size_t b = 0;
+        while (us > 1 && b + 1 < kLatBuckets) {
+            us >>= 1;
+            ++b;
+        }
+        read_lat_hist[b].fetch_add(1, std::memory_order_relaxed);
+    }
+
     void dump() const;
 };
 
@@ -76,12 +99,16 @@ void perf_log_infer_end();
 void trace_expert_lookup(const void* provider, bool simultaneous, const std::vector<std::pair<uint32_t, bool>>& experts_and_miss);
 bool expert_trace_enabled();
 
+/// Frees the recycled host buffers of MOE_OTD_PERSISTENT_BUFS
+void release_payload_pool();
+
 class ParallelWeightReader {
 public:
     /// `force_direct`: read with O_DIRECT whatever MOE_OTD_READ_MODE says (Linux; a failing direct read falls back to a buffered one)
     explicit ParallelWeightReader(const std::filesystem::path& weights_path, bool force_direct = false) : _weights_path(weights_path), _force_direct(force_direct) {}
 
     ~ParallelWeightReader() {
+        release_payload_pool();
         if (_opened) {
             ov::util::close_file_handle(_shared_handle);
         }
@@ -102,6 +129,9 @@ public:
     /// Thread-safe: may be called concurrently (positional reads; on Windows every call uses its own handle).
     /// MOE_OTD_READ_MODE=2 reads with O_DIRECT (Linux, off by default; unaligned slices go through an aligned bounce buffer, failures fall back to buffered).
     void read(char* dst, size_t size, size_t file_offset);
+    /// O_DIRECT read of the 4096-aligned window around [file_offset, file_offset + size) into `aligned_buf` (4096-aligned, capacity >= size + 8192).
+    /// On success the requested bytes are at aligned_buf + skew. false (nothing usable read) when O_DIRECT is not active or fails: use read() then.
+    bool read_window(char* aligned_buf, size_t capacity, size_t file_offset, size_t size, size_t& skew);
 
     struct Segment {
         char* dst;
