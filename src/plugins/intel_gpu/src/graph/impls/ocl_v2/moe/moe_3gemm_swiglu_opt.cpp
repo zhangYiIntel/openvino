@@ -2967,6 +2967,29 @@ public:
         _hidden_size = static_cast<int>(config.hidden_size);
         _intermediate_size = static_cast<int>(config.inter_size);
 #    ifdef OV_GPU_WITH_OCL_RT
+        // DIAGNOSTIC (OV_GPU_LES_HIDDEN_DUMP=<file>): the hidden state the MoE layer gets (input 0) and the experts it selects, one record per layer and token,
+        // to evaluate offline how well other layers' inputs predict the routing.  record = u16 id_len, id, u32 top_k ids, f16 hidden[hidden_size]
+        static std::FILE* hidden_dump = [] {
+            const char* path = std::getenv("OV_GPU_LES_HIDDEN_DUMP");
+            return (path && *path) ? std::fopen(path, "wb") : nullptr;
+        }();
+        if (hidden_dump && token_num == 1) {
+            stream.wait_for_events(events);
+            auto hidden = instance.input_memory_ptr(0);
+            OPENVINO_ASSERT(hidden->get_layout().data_type == data_types::f16 && hidden->get_layout().count() == static_cast<size_t>(config.hidden_size),
+                            "hidden dump expects one f16 row");
+            std::vector<uint16_t> row(static_cast<size_t>(config.hidden_size));
+            hidden->copy_to(stream, row.data(), 0, 0, row.size() * sizeof(uint16_t), true);
+            std::vector<uint32_t> ids(static_cast<size_t>(config.top_k));
+            scratch.topk_id->copy_to(stream, ids.data(), 0, 0, ids.size() * sizeof(uint32_t), true);
+            const std::string& id = instance.id();
+            const uint16_t id_len = static_cast<uint16_t>(id.size());
+            std::fwrite(&id_len, sizeof(id_len), 1, hidden_dump);
+            std::fwrite(id.data(), 1, id_len, hidden_dump);
+            std::fwrite(ids.data(), sizeof(uint32_t), ids.size(), hidden_dump);
+            std::fwrite(row.data(), sizeof(uint16_t), row.size(), hidden_dump);
+            std::fflush(hidden_dump);
+        }
         using les_clock = std::chrono::steady_clock;
         static les_clock::time_point previous_entry{};
         static uint64_t acc_predict = 0, acc_drain = 0, acc_ids = 0, acc_submit = 0, acc_cycle = 0, acc_calls = 0;
