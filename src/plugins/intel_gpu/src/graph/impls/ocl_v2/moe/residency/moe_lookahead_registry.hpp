@@ -83,6 +83,8 @@ public:
         return static_cast<bool>(m_cpu_executor);
     }
     void prefetch(const cldnn::primitive_inst* current_moe);
+    // EXPERIMENT (MOE_LES_ORACLE_TRACE=<MOE_OTD_TRACE_FILE of a previous run>): compare the experts a layer really routes with the recorded ones
+    void check_oracle(const cldnn::primitive_id& id, const std::vector<uint32_t>& routed);
     // Stores the layer input as the "previous token" half of its predictor head; a no-op without a predictor.
     void update_previous(const cldnn::primitive_id& id, const cldnn::memory::ptr& hidden, const std::vector<cldnn::event::ptr>& ready);
 

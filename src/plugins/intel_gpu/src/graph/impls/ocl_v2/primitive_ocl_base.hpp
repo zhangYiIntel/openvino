@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "stage_profile.hpp"
 #include <algorithm>
 #include <memory>
 #include <utility>
@@ -276,7 +277,12 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
             kernel_dump_info.add_entry_point(stage.kernel->get_id());
         }
 
-        return stream.enqueue_kernel(*stage.kernel, params, {}, events, needs_completion_event);
+        const bool profile_stage = stage_profile::active();
+        auto stage_event = stream.enqueue_kernel(*stage.kernel, params, {}, events, needs_completion_event || profile_stage);
+        if (profile_stage) {
+            stage_profile::record(stage.kernel->get_id(), stage_event);
+        }
+        return stage_event;
     }
 
     virtual std::vector<size_t> get_stages_execution_order(const cldnn::kernel_impl_params& impl_params) const {

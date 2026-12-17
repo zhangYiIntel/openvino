@@ -5,6 +5,11 @@
 #include "moe_lookahead_registry.hpp"
 
 #include <cstdlib>
+#include <unordered_map>
+#include <string>
+#include <vector>
+#include <fstream>
+#include <atomic>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -20,6 +25,58 @@ namespace ov::intel_gpu::ocl::moe {
 namespace {
 std::mutex otd_weight_buffer_mutex;
 std::unordered_map<const void*, const LookaheadContext*> otd_weight_buffer_owners;
+
+
+// EXPERIMENT: a 100% accurate "prediction" replayed from the MOE_OTD_TRACE_FILE of an earlier run of the same greedy generation
+struct OracleTable {
+    std::unordered_map<uint64_t, std::vector<std::vector<uint32_t>>> steps;  // exec -> layer (order of the S lines) -> routed experts
+    bool enabled = false;
+    std::atomic<uint64_t> checked{0}, mismatched{0}, used{0};
+};
+OracleTable& oracle_table() {
+    static OracleTable table;
+    static const bool loaded = [&]() {
+        OracleTable& t = table;
+        const char* path = std::getenv("MOE_LES_ORACLE_TRACE");
+        if (!path || !*path) {
+            return false;
+        }
+        std::ifstream in(path);
+        std::string line;
+        while (std::getline(in, line)) {
+            std::istringstream fields(line);
+            uint64_t exec = 0;
+            std::string provider, kind;
+            if (!(fields >> exec >> provider >> kind) || kind != "S") {
+                continue;
+            }
+            std::vector<uint32_t> experts;
+            std::string item;
+            while (fields >> item) {
+                experts.push_back(static_cast<uint32_t>(std::stoul(item.substr(0, item.find(':')))));
+            }
+            if (exec > 0 && experts.size() == 10) {
+                t.steps[exec].push_back(std::move(experts));
+            }
+        }
+        t.enabled = !t.steps.empty();
+        std::cerr << "[LES_ORACLE] loaded " << t.steps.size() << " decode steps from " << path << "\n";
+        return true;
+    }();
+    (void)loaded;
+    return table;
+}
+const std::vector<uint32_t>* oracle_lookup(size_t layer) {
+    auto& table = oracle_table();
+    if (!table.enabled) {
+        return nullptr;
+    }
+    const auto step = table.steps.find(moe_otd::exec_count());
+    if (step == table.steps.end() || layer >= step->second.size()) {
+        return nullptr;
+    }
+    return &step->second[layer];
+}
 
 bool log_les_stats() {
     const auto* value = std::getenv("OV_GPU_LES_LOG_STATS");
@@ -417,6 +474,14 @@ bool LookaheadContext::predict(const LookaheadLayerDesc& next_layer,
     if (state.consumed && !state.consumed->load(std::memory_order_acquire)) {
         return true;
     }
+    if (const auto* recorded = oracle_lookup(m_layer_indices.at(target))) {
+        cl::UserEvent done(m_prefetcher->get_copy_queue().getInfo<CL_QUEUE_CONTEXT>());
+        done.setStatus(CL_COMPLETE);
+        oracle_table().used.fetch_add(1);
+        state = {hidden, ready, nullptr, nullptr, std::make_shared<cldnn::ocl::ocl_event>(done), std::make_shared<std::atomic<bool>>(true), false,
+                 std::make_shared<std::vector<uint32_t>>(*recorded), m_epoch};
+        return true;
+    }
     auto result = [&]() -> LookaheadReadback::Result {
         if (auto* head = predictor_head(target)) {
             if (m_cpu_executor) {
@@ -523,6 +588,26 @@ void LookaheadContext::update_previous(const cldnn::primitive_id& id, const cldn
     // The last row is the newest token of a prefill chunk.
     const auto& queue = m_prefetcher->get_copy_queue();
     head->store_previous(*hidden, layout.count() * sizeof(ov::float16) - row_bytes, queue, waits);
+}
+
+void LookaheadContext::check_oracle(const cldnn::primitive_id& id, const std::vector<uint32_t>& routed) {
+    auto& table = oracle_table();
+    const auto found = m_layer_indices.find(id);
+    if (!table.enabled || found == m_layer_indices.end()) {
+        return;
+    }
+    if (const auto* recorded = oracle_lookup(found->second)) {
+        std::vector<uint32_t> a = routed, b = *recorded;
+        std::sort(a.begin(), a.end());
+        std::sort(b.begin(), b.end());
+        table.checked.fetch_add(1);
+        if (a != b) {
+            table.mismatched.fetch_add(1);
+        }
+        if (table.checked.load() % 2000 == 0) {
+            std::cerr << "[LES_ORACLE] checked=" << table.checked.load() << " mismatched=" << table.mismatched.load() << " used=" << table.used.load() << "\n";
+        }
+    }
 }
 
 bool LookaheadContext::has_no_speculative_slots(const cldnn::primitive_id& id) const {

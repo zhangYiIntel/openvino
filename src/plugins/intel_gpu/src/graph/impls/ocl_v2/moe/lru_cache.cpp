@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <limits>
 #include "lru_cache.hpp"
 
 #include <algorithm>
@@ -221,7 +222,12 @@ std::optional<LRUCache::Partition> LRUCache::partition_3way(const std::vector<ui
 }
 
 size_t LRUCache::speculative_quota(size_t capacity, size_t top_k) {
-    return top_k < capacity ? std::min(top_k, capacity - top_k) : 0;
+    // EXPERIMENT (MOE_LES_MAX_PREFETCH=<n>): at most n speculative loads in flight per layer
+    static const size_t cap = [] {
+        const char* v = std::getenv("MOE_LES_MAX_PREFETCH");
+        return (v && *v) ? static_cast<size_t>(std::atoi(v)) : std::numeric_limits<size_t>::max();
+    }();
+    return top_k < capacity ? std::min({top_k, capacity - top_k, cap}) : 0;
 }
 
 std::optional<LRUCache::Load> LRUCache::reserve_speculative(uint32_t expert_id,

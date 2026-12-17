@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <string>
+#include <regex>
+#include <iostream>
+#include <atomic>
 #include "moe_offload_constant.hpp"
 
 #include <cstdlib>
@@ -266,7 +270,39 @@ size_t get_moe_offload_slot_count(const ov::op::internal::MOECompressed& moe, si
         return 0;
     }
     // offload_ratio is the % on disk; GPU-resident experts = max(1, total * (100 - ratio) / 100)
-    return std::max<size_t>(1, static_cast<size_t>(moe.get_config().num_expert) * (100 - offload_ratio) / 100);
+    const size_t uniform = std::max<size_t>(1, static_cast<size_t>(moe.get_config().num_expert) * (100 - offload_ratio) / 100);
+    // EXPERIMENT (MOE_OTD_LAYER_SLOTS=<file with one slot count per layer, whitespace separated>): a different number of resident experts per layer
+    static const std::vector<size_t> per_layer = [] {
+        std::vector<size_t> slots;
+        if (const char* path = std::getenv("MOE_OTD_LAYER_SLOTS")) {
+            std::ifstream in(path);
+            size_t value = 0;
+            while (in >> value) {
+                slots.push_back(value);
+            }
+            std::cerr << "[OTD_SLOTS] per-layer slot table with " << slots.size() << " entries from " << path << std::endl;
+        }
+        return slots;
+    }();
+    if (!per_layer.empty()) {
+        static const std::regex layer_pattern(R"(layers\.(\d+)\.)");
+        std::smatch match;
+        const std::string name = moe.get_friendly_name();
+        if (std::regex_search(name, match, layer_pattern)) {
+            const size_t layer = std::stoul(match[1].str());
+            if (layer < per_layer.size()) {
+                static std::atomic<int> shown{0};
+                const size_t slots = std::min<size_t>(std::max<size_t>(1, per_layer[layer]), static_cast<size_t>(moe.get_config().num_expert));
+                if (shown.fetch_add(1) < 3) {
+                    std::cerr << "[OTD_SLOTS] " << name << " -> layer " << layer << ": " << slots << " slots (uniform would be " << uniform << ")" << std::endl;
+                }
+                return slots;
+            }
+        } else if (std::getenv("MOE_OTD_LAYER_SLOTS_VERBOSE")) {
+            std::cerr << "[OTD_SLOTS] no layer index in the MoE node name: " << name << std::endl;
+        }
+    }
+    return uniform;
 }
 
 size_t get_weights_file_offset(const ov::op::v0::Constant& constant, const std::filesystem::path& weights_path) {

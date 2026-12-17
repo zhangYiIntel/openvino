@@ -85,6 +85,8 @@ struct OtdPerfCounters {
 
 OtdPerfCounters* get_perf_counters();
 bool les_trace_enabled();
+/// Number of network executions finished so far (the `exec` column of MOE_OTD_TRACE_FILE).
+uint64_t exec_count();
 bool les_prediction_compare_enabled();
 uint64_t les_device_time(cldnn::stream& stream);
 void les_trace_interval(const char* kind, uint64_t start, uint64_t end);

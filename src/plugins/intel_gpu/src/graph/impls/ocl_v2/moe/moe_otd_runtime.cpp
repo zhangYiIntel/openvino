@@ -123,6 +123,10 @@ std::FILE* get_trace_file() {
 std::mutex g_trace_mutex;
 }  // namespace
 
+uint64_t exec_count() {
+    return g_exec_count.load(std::memory_order_relaxed);
+}
+
 bool expert_trace_enabled() {
     return get_trace_file() != nullptr;
 }
@@ -443,7 +447,35 @@ void ParallelWeightReader::read(char* dst, size_t size, size_t file_offset) {
                 return true;
             };
             if (reinterpret_cast<uintptr_t>(dst) % A == 0 && file_offset % A == 0 && size % A == 0) {
-                if (pread_at_least(dst, size, size, file_offset)) {
+                // EXPERIMENT (MOE_OTD_SPLIT_READ=<k>): one expert block is read as k page-aligned pieces by k threads at once (a higher queue depth per expert)
+                static const size_t split = [] {
+                    const char* v = std::getenv("MOE_OTD_SPLIT_READ");
+                    return (v && *v) ? static_cast<size_t>(std::max(1, std::atoi(v))) : size_t{1};
+                }();
+                if (split > 1 && size >= split * A) {
+                    const size_t chunk = ((size / split) + A - 1) / A * A;
+                    std::atomic<bool> all_ok{true};
+                    std::vector<std::thread> helpers;
+                    for (size_t c = 1; c < split && c * chunk < size; ++c) {
+                        const size_t off = c * chunk, len = std::min(chunk, size - off);
+                        helpers.emplace_back([&, off, len] {
+                            if (!pread_at_least(dst + off, len, len, file_offset + off)) {
+                                all_ok.store(false);
+                            }
+                        });
+                    }
+                    const size_t first = std::min(chunk, size);
+                    if (!pread_at_least(dst, first, first, file_offset)) {
+                        all_ok.store(false);
+                    }
+                    for (auto& t : helpers) {
+                        t.join();
+                    }
+                    if (all_ok.load()) {
+                        g_direct_ok.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                } else if (pread_at_least(dst, size, size, file_offset)) {
                     g_direct_ok.fetch_add(1, std::memory_order_relaxed);
                     return;
                 }

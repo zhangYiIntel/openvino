@@ -3,12 +3,16 @@
 //
 
 // clang-format off
+#include <algorithm>
+#include <cmath>
+#include <numeric>
 #include <chrono>
 #include "moe_3gemm_dyn_quan.hpp"
 #include "moe_3gemm_int3_gemm.hpp"
 #include "moe_3gemm_int3_gemv.hpp"
 #include "moe_otd_runtime.hpp"
 #include "moe_3gemm_swiglu_opt.hpp"
+#include "../stage_profile.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
 #include "lru_cache.hpp"
 #include "expert_weight_providers.hpp"
@@ -1360,6 +1364,8 @@ public:
     // Instance-specific flags (not static to avoid race conditions)
     // Set by config: build the routing masks on the GPU for prefill, overriding the per-impl heuristic
     bool force_gpu_mask_gen_prefill = false;
+    // EXPERIMENT (MOE_OTD_GPU_MASK): set while a step ran through the GPU mask gen after an offload lease
+    bool _otd_gpu_mask_used = false;
     // Weights without a batched GEMV OCL kernel run decode through OneDNN grouped GEMM instead
     MoeGemmImpl decode_impl = MoeGemmImpl::batched_gemv;  // token_num <= batched_gemv_threshold
     MoeGemmImpl prefill_impl = MoeGemmImpl::per_expert_onednn;
@@ -1431,8 +1437,22 @@ public:
     }
 
     // Whether the grouped GEMM GPU mask gen stage and its per-expert buffers are needed
+    // EXPERIMENT (MOE_OTD_GPU_MASK=<max tokens>): with offloaded u3 experts, the routing tables of the grouped GEMM are built by the GPU mask gen kernel from the
+    // slot ids of the lease (the host only leases the slots, it no longer builds and uploads the tables), for steps of at most that many tokens
+    static size_t otd_gpu_mask_max_tokens() {
+        static const size_t value = [] {
+            const char* v = std::getenv("MOE_OTD_GPU_MASK");
+            return (v && *v) ? static_cast<size_t>(std::max(0, std::atoi(v))) : size_t{0};
+        }();
+        return value;
+    }
+    bool otd_gpu_mask_enabled() const {
+        return otd_gpu_mask_max_tokens() > 0 && uses_int3_gemm() && _weight_provider && _weight_provider->is_offloaded();
+    }
+
     bool needs_grouped_gpu_mask_gen() const {
-        return is_grouped_gemm(decode_impl) || (is_grouped_gemm(prefill_impl) && force_gpu_mask_gen_prefill);
+        return is_grouped_gemm(decode_impl) || (is_grouped_gemm(prefill_impl) && force_gpu_mask_gen_prefill) ||
+               (otd_gpu_mask_enabled() && is_grouped_gemm(prefill_impl));
     }
 
     // Resident single-token decode on the batched GEMV path uses none of the gather/scatter scratch buffers
@@ -2257,7 +2277,12 @@ public:
 
         kernel_dump_info.add_entry_point(stage.kernel->get_id());
 
-        return stream.enqueue_kernel(*stage.kernel, desc, {}, events, needs_completion_event);
+        const bool profile_stage = stage_profile::active();
+        auto stage_event = stream.enqueue_kernel(*stage.kernel, desc, {}, events, needs_completion_event || profile_stage);
+        if (profile_stage) {
+            stage_profile::record(stage.kernel->get_id(), stage_event);
+        }
+        return stage_event;
     }
 
     static auto get_input_info(typed_primitive_inst<moe_3gemm_fused_compressed>& instance, int idx) {
@@ -3063,6 +3088,7 @@ public:
             for (auto expert : experts) {
                 OPENVINO_ASSERT(expert < static_cast<uint32_t>(config.num_expert), "Lookahead TopK readback outside expert range: layer=", instance.id(), ", expert=", expert);
             }
+            _lookahead->check_oracle(instance.id(), experts);
         } else if (demand_les) {
             _lookahead->demand_partitioned(instance.id());
             _lookahead->prefetcher().drain();
@@ -3706,7 +3732,42 @@ public:
         expert_mask_cpu expert_mask;
         get_expert_mask_from_gpu(config, topk_id_mem, stream, expert_mask, token_num);
 
-        for (size_t expert_no = 0; expert_no < config.num_expert; expert_no++) {
+        // EXPERIMENT (MOE_OTD_PREFILL_ORDER=0|1|2): the order the experts of a prefill chunk run in decides which of them the LRU cache holds when the
+        // first decode step starts. 0: expert id order (the last loaded, the highest ids, stay); 1: ascending token count; 2: ascending recency-weighted
+        // token count (weight 2^(-age/64), age in tokens before the end of the chunk), so that the experts the end of the prompt used stay resident.
+        static const int prefill_order_mode = [] {
+            const char* v = std::getenv("MOE_OTD_PREFILL_ORDER");
+            return (v && *v) ? std::atoi(v) : 0;
+        }();
+        std::vector<size_t> expert_order(config.num_expert);
+        std::iota(expert_order.begin(), expert_order.end(), size_t{0});
+        // token_num of a continuous-batching step is not always the sequence length of the chunk: take the number of tokens from the masks
+        size_t mask_pairs = 0;
+        long long mask_last_token = -1;
+        for (const auto& tokens_of_expert : expert_mask.batch) {
+            mask_pairs += tokens_of_expert.size();
+            for (const auto token : tokens_of_expert) {
+                mask_last_token = std::max<long long>(mask_last_token, token);
+            }
+        }
+        const long long chunk_tokens = mask_last_token + 1;
+        if (prefill_order_mode != 0 && mask_pairs / std::max<size_t>(config.top_k, 1) > 32 && _weight_provider->is_offloaded() &&
+            expert_mask.batch.size() >= config.num_expert) {
+            std::vector<double> score(config.num_expert, 0.0);
+            for (size_t e = 0; e < config.num_expert; e++) {
+                if (prefill_order_mode == 1) {
+                    score[e] = static_cast<double>(expert_mask.batch[e].size());
+                } else {
+                    for (const auto token : expert_mask.batch[e]) {
+                        score[e] += std::exp2(-static_cast<double>(chunk_tokens - 1 - static_cast<long long>(token)) / 64.0);
+                    }
+                }
+            }
+            std::stable_sort(expert_order.begin(), expert_order.end(), [&](size_t a, size_t b) {
+                return score[a] < score[b];
+            });
+        }
+        for (size_t expert_no : expert_order) {
             if (expert_no >= expert_mask.pred_flag.size()) {
                 OPENVINO_THROW("expert_no=", expert_no, " is out of bounds");
             }
@@ -3781,6 +3842,37 @@ public:
         // Step 1: CPU mask generation (topk_id already flushed by caller)
         // ----------------------------------------------------------------
         cldnn::event::ptr ret_event = events.empty() ? nullptr : events[0];
+        _otd_gpu_mask_used = false;
+        if (otd_gpu_mask_enabled() && impl == MoeGemmImpl::int3_grouped_gemm && token_num <= otd_gpu_mask_max_tokens() && int3_grouped_gemm_mask_gen &&
+            int3_grouped_gemm_mask_gen->kernel != nullptr) {
+            // lease the slots (host sync on the top-k, as before), then build the tables on the GPU from the slot ids
+            bool needs_fallback = false;
+            on_before_batched_gemv(stream, instance, scratch, token_num * static_cast<size_t>(max_topk), needs_fallback);
+            if (!needs_fallback && scratch._expert_index_buffer) {
+                const auto& im = instance.get_intermediates_memories();
+                const size_t slots = static_cast<size_t>(num_grouped_experts);
+                std::vector<memory::ptr> mask_outputs{im[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT],
+                                                      im[MOE_INTERNAL_BUFFER_GROUPED_OFFSETS],
+                                                      im[MOE_INTERNAL_BUFFER_ACTIVATED_EXPERT_IDS],
+                                                      im[MOE_INTERNAL_BUFFER_TOKEN_LEN_PER_ACTIVATED_EXPERT],
+                                                      im[MOE_INTERNAL_BUFFER_ACTUAL_USED_EXPERT_NUM],
+                                                      im[MOE_INTERNAL_BUFFER_ROW_LUT],
+                                                      im[MOE_INTERNAL_BUFFER_INT3_TILES]};
+                auto mask_event = execute_stage({},
+                                                instance,
+                                                *int3_grouped_gemm_mask_gen,
+                                                {scratch._expert_index_buffer},
+                                                mask_outputs,
+                                                {slots, 1, 1},
+                                                {slots, 1, 1},
+                                                false,
+                                                {static_cast<int>(token_num)});
+                const size_t tile_count = MoE3GemmInt3Gemm::get_max_tiles(slots, token_num * static_cast<size_t>(max_topk));
+                _otd_gpu_mask_used = true;
+                return exec_grouped_gemm_core(mask_event, stream, instance, scratch, impl, static_cast<int>(token_num), tile_count);
+            }
+            // the lease failed (more experts than slots): the host path below falls back as before
+        }
         // Flat list of source token indices per expert – input for prefill_gather
         std::vector<int32_t> tokens_per_expert_cpu(token_num * max_topk, -1);
         // Per-activated-expert token counts, reduced to the OneDNN max-group-size dispatch hint
@@ -4322,6 +4414,7 @@ public:
         size_t token_num = get_seq_len(hidden_states_layout);
 
         bind_weights_on_first_exec(instance);
+        const stage_profile::Scope stage_profile_scope(token_num, moe_otd::exec_count());
 
         scratch_buffers scratch;
         prepare_internal_buffers(instance, scratch, token_num);
@@ -4398,7 +4491,12 @@ public:
                 // back-and-forth submissions, so the shared expert's down_proj sum post-op
                 // (which reads+writes final_hidden_states) can race with scatter_reduce.
                 // Force the scatter_reduce write to be visible before submitting the shared expert.
-                ret_env->wait();
+                if (_otd_gpu_mask_used && std::getenv("MOE_OTD_GPU_MASK_BARRIER")) {
+                    // the work stays on the in-order device queue: order the shared expert after the scatter on the device, no host stall
+                    stream.enqueue_barrier();
+                } else {
+                    ret_env->wait();
+                }
             }
             execute_shared_expert(stream.get_onednn_stream(), static_cast<int>(token_num), hidden_states_mem_ptr, final_hidden_states_mem_ptr, scratch);
         }
