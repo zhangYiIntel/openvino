@@ -101,6 +101,137 @@ KERNEL(moe_int3_gemm)(
     if (tile.y >= rows) {
         return;
     }
+#ifndef SMALL_M_TOKENS
+#   define SMALL_M_TOKENS 8
+#endif
+#ifndef SMALL_M_UNROLL_K
+#   define SMALL_M_UNROLL_K (K_SIZE == 640 || SMALL_M_TOKENS <= 1 || SMALL_M_TOKENS == 5 || SMALL_M_TOKENS == 6 ? 1 : SMALL_M_TOKENS >= 7 ? 2 : 0)
+#endif
+#define SMALL_NB 1
+    // Small-M dispatch: every expert has at most eight rows. Instead of assigning
+    // the four subgroups to four (mostly empty) 16-row tiles, give each subgroup
+    // a different column block of the same 8-row tile. Weights are decoded straight
+    // into DPAS registers, so this path has no SLM traffic or work-group barriers.
+    // The host selects it through the narrower global-x dispatch; the regular path
+    // below is unchanged and still shares each weight tile across four row tiles.
+    if (get_global_size(0) == N_SIZE / (SMALL_NB * SG_M)) {
+        const uint m0 = (uint)tile.y;
+        const uint n0 = ((uint)get_group_id(0) * SG_M + sg) * SMALL_NB * SIMD;
+        const __global char* A = quantized_input + (size_t)row_begin * K_SIZE;
+        const size_t V = (size_t)(row_begin + min((int)(m0 + lane), rows - 1)) * GROUPS_K;
+
+        float acc_f[SMALL_NB][SMALL_M_TOKENS];
+        unroll_for (uint j = 0; j < SMALL_NB; ++j)
+            unroll_for (uint t = 0; t < SMALL_M_TOKENS; ++t)
+                acc_f[j][t] = 0.0f;
+
+#if GATE_ACT_MUL
+        __global void* up_rows = (__global void*)(up + (size_t)row_begin * N_SIZE);
+#    if SMALL_NB == 1
+        intel_sub_group_2d_block_prefetch_16b_16r16x1c(up_rows, N_SIZE * 2, rows, N_SIZE * 2, (int2)(n0, m0));
+#    elif SMALL_NB == 2
+        intel_sub_group_2d_block_prefetch_16b_16r16x2c(up_rows, N_SIZE * 2, rows, N_SIZE * 2, (int2)(n0, m0));
+#    else
+#        error "moe_3gemm_int3_gemm.cl - no up prefetch for this SMALL_NB"
+#    endif
+#endif
+
+        // Ping-pong weight registers issue the next group's loads before the
+        // current group's DPAS. Named buffers (rather than raw[g % 2]) keep all
+        // accesses static and prevent private-array spills to local memory.
+        uint3 raw0[CHUNKS_PER_GROUP][SMALL_NB];
+        uint3 raw1[CHUNKS_PER_GROUP][SMALL_NB];
+        uint raw_zp0[SMALL_NB];
+        uint raw_zp1[SMALL_NB];
+
+#define SMALL_LOAD_RAW(g_, raw_, z_)                                                   \
+        do {                                                                          \
+            unroll_for (uint j = 0; j < SMALL_NB; ++j) {                                    \
+                const uint col = n0 + j * SIMD + lane;                                \
+                z_[j] = (uint)WEI_ZP(expert, col, g_);                                \
+                const __global uint* wp = weights +                                   \
+                    ((size_t)expert * N_SIZE + col) * CHUNKS_K * GRANULE_UINTS;        \
+                unroll_for (uint c = 0; c < CHUNKS_PER_GROUP; ++c)                    \
+                    raw_[c][j] = vload3((g_) * CHUNKS_PER_GROUP + c, wp);             \
+            }                                                                         \
+        } while (0)
+
+#define SMALL_COMPUTE(g_, raw_, z_)                                                   \
+        do {                                                                          \
+            float bs[SMALL_NB];                                                             \
+            unroll_for (uint j = 0; j < SMALL_NB; ++j)                                      \
+                bs[j] = WEI_SCALE(expert, n0 + j * SIMD + lane, g_);                  \
+            const float a_scale = (float)a_scales[V + (g_)];                          \
+                                                                                      \
+            ushort a_all[NH][16] = {};                                                     \
+            unroll_for (uint h = 0; h < NH; ++h)                                      \
+                intel_sub_group_2d_block_read_8b_8r32x2c(                             \
+                    (__global void*)A, K_SIZE, rows, K_SIZE,                          \
+                    (int2)((g_) * GROUP_SIZE + h * 2 * K_CHUNK, m0), a_all[h]);       \
+                                                                                      \
+            int8 acc[SMALL_NB];                                                             \
+            unroll_for (uint j = 0; j < SMALL_NB; ++j)                                      \
+                acc[j] = (int8)(0);                                                   \
+            unroll_for (uint c = 0; c < CHUNKS_PER_GROUP; ++c) {                      \
+                short8 a = (short8)(0);                                                             \
+                unroll_for (uint t = 0; t < 8; ++t)                                   \
+                    a[t] = as_short(a_all[c / 2][(c % 2) * 8 + t]);                   \
+                unroll_for (uint j = 0; j < SMALL_NB; ++j) {                                \
+                    const int4 w = FUNC_CALL(sub_zp_b4)(                              \
+                        FUNC_CALL(u3_to_dpas_b4)(raw_[c][j].s0, raw_[c][j].s1,        \
+                                                raw_[c][j].s2), z_[j]);               \
+                    acc[j] = intel_sub_group_i8_i4_matrix_mad_k32(a, w, acc[j]);       \
+                }                                                                     \
+            }                                                                         \
+            unroll_for (uint t = 0; t < SMALL_M_TOKENS; ++t) {                                     \
+                const float as = sub_group_broadcast(a_scale, t);                     \
+                unroll_for (uint j = 0; j < SMALL_NB; ++j)                                  \
+                    acc_f[j][t] = fma((float)acc[j][t] * as, bs[j], acc_f[j][t]);     \
+            }                                                                         \
+        } while (0)
+
+        SMALL_LOAD_RAW(0, raw0, raw_zp0);
+        #if SMALL_M_UNROLL_K == 1
+        unroll_for (uint g = 0; g < GROUPS_K; ++g) {
+#elif SMALL_M_UNROLL_K > 1
+        __attribute__((opencl_unroll_hint(SMALL_M_UNROLL_K))) for (uint g = 0; g < GROUPS_K; ++g) {
+#else
+        for (uint g = 0; g < GROUPS_K; ++g) {
+#endif
+            if ((g & 1u) == 0) {
+                if (g + 1 < GROUPS_K)
+                    SMALL_LOAD_RAW(g + 1, raw1, raw_zp1);
+                SMALL_COMPUTE(g, raw0, raw_zp0);
+            } else {
+                if (g + 1 < GROUPS_K)
+                    SMALL_LOAD_RAW(g + 1, raw0, raw_zp0);
+                SMALL_COMPUTE(g, raw1, raw_zp1);
+            }
+        }
+
+#undef SMALL_LOAD_RAW
+#undef SMALL_COMPUTE
+
+        unroll_for (uint t = 0; t < SMALL_M_TOKENS; ++t) {
+            if ((int)(m0 + t) < rows) {
+                unroll_for (uint j = 0; j < SMALL_NB; ++j) {
+                    const size_t idx = (size_t)(row_begin + m0 + t) * N_SIZE + n0 + j * SIMD + lane;
+#if GATE_ACT_MUL
+                    output[idx] = (half)(MOE_GATE_ACT(acc_f[j][t]) * (float)up[idx]);
+#else
+                    output[idx] = (half)acc_f[j][t];
+#endif
+                }
+            }
+        }
+        return;
+    }
+
+
+#undef SMALL_NB
+#undef SMALL_M_UNROLL_K
+#undef SMALL_M_TOKENS
+
     const uint m0 = (uint)tile.y + sg * TILE_M;
     const uint n0 = (uint)get_group_id(0) * NB * SIMD;
     const bool has_rows = (int)m0 < rows;

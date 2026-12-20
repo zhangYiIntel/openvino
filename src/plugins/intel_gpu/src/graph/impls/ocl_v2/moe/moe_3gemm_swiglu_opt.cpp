@@ -903,6 +903,17 @@ public:
     Stage::Ptr int3_gate = make_stage<MoE3GemmInt3Gemm>(MoE3GemmInt3Gemm::Projection::GATE_UP, /*gate=*/true);
     Stage::Ptr int3_down = make_stage<MoE3GemmInt3Gemm>(MoE3GemmInt3Gemm::Projection::DOWN);
 
+    std::array<Stage::Ptr, 9> make_int3_small_m_stages(MoE3GemmInt3Gemm::Projection proj, bool gate = false) {
+        std::array<Stage::Ptr, 9> stages;
+        for (size_t tokens = 1; tokens <= 8; ++tokens) {
+            stages[tokens] = make_stage<MoE3GemmInt3Gemm>(proj, gate, tokens);
+        }
+        return stages;
+    }
+    std::array<Stage::Ptr, 9> int3_up_small_m = make_int3_small_m_stages(MoE3GemmInt3Gemm::Projection::GATE_UP);
+    std::array<Stage::Ptr, 9> int3_gate_small_m = make_int3_small_m_stages(MoE3GemmInt3Gemm::Projection::GATE_UP, /*gate=*/true);
+    std::array<Stage::Ptr, 9> int3_down_small_m = make_int3_small_m_stages(MoE3GemmInt3Gemm::Projection::DOWN);
+
     struct dnnl_weights {
         dnnl::memory weight;
         dnnl::memory scale;
@@ -1636,6 +1647,11 @@ public:
                 add_stage(int3_up, params);
                 add_stage(int3_gate, params);
                 add_stage(int3_down, params);
+                for (size_t tokens = 1; tokens <= 8; ++tokens) {
+                    add_stage(int3_up_small_m[tokens], params);
+                    add_stage(int3_gate_small_m[tokens], params);
+                    add_stage(int3_down_small_m[tokens], params);
+                }
             }
         }
         if (needs_grouped_gpu_mask_gen()) {
@@ -4067,6 +4083,12 @@ public:
         auto tiles = intermediates_memories[MOE_INTERNAL_BUFFER_INT3_TILES];
         const auto& wei = scratch.moe_fusion_wei_addr;
         const auto& impl_params = *instance.get_impl_params();
+        const auto& config = instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config;
+        // Each token contributes at most one row to an expert. Build one DPAS
+        // specialization per token count so accumulator, scale and store loops
+        // contain only the rows that can be present.
+        const size_t token_num = static_cast<size_t>(total_rows) / static_cast<size_t>(config.top_k);
+        const size_t small_m_tokens = token_num >= 1 && token_num <= 8 ? token_num : 0;
 
         // w: weight index (gate, up, down). The gate GEMM reads the up output for its act(gate) * up epilogue.
         const auto gemm = [&](int w, Stage& stage, memory::ptr output) {
@@ -4077,12 +4099,14 @@ public:
             if (w == 0) {
                 inputs.push_back(scratch.up);
             }
-            ret_event = execute_stage({ret_event}, instance, stage, inputs, {output}, {n / nb, tile_count * sg_m, 1}, {simd, sg_m, 1});
+            const bool small_m = small_m_tokens != 0 && n % (sg_m * simd) == 0;
+            const size_t global_x = small_m ? n / sg_m : n / nb;
+            ret_event = execute_stage({ret_event}, instance, stage, inputs, {output}, {global_x, tile_count * sg_m, 1}, {simd, sg_m, 1});
         };
 
         ret_event = exec_prefill_gather(ret_event, instance, total_rows, /*quantize=*/true);
-        gemm(1, *int3_up, scratch.up);
-        gemm(0, *int3_gate, scratch.gate);
+        gemm(1, small_m_tokens != 0 ? *int3_up_small_m[small_m_tokens] : *int3_up, scratch.up);
+        gemm(0, small_m_tokens != 0 ? *int3_gate_small_m[small_m_tokens] : *int3_gate, scratch.gate);
         // Down input: act(gate) * up, which the gate GEMM wrote to scratch.gate
         ret_event = exec_dyn_quan_quantize(ret_event,
                                            instance,
@@ -4091,7 +4115,7 @@ public:
                                            gemm_input,
                                            gemm_input_scales,
                                            static_cast<size_t>(total_rows));
-        gemm(2, *int3_down, scratch.y);
+        gemm(2, small_m_tokens != 0 ? *int3_down_small_m[small_m_tokens] : *int3_down, scratch.y);
         return ret_event;
     }
 

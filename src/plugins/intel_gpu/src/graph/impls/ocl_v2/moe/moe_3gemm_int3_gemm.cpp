@@ -68,6 +68,9 @@ JitConstants MoE3GemmInt3Gemm::get_jit_constants(const RuntimeParams& params) co
     jit.make("SG_M", TILE_SG_M);
     jit.make("TILE_M", TILE_ROWS / TILE_SG_M);
     jit.make("NB", get_tile_nb(params.get_device_info(), m_proj, group_size));
+    if (m_max_rows != 0) {
+        jit.make("SMALL_M_TOKENS", m_max_rows);
+    }
     if (m_gate) {
         jit.make("GATE_ACT_MUL", 1);
         jit.make("MOE_GATE_ACT_NATIVE", 1);
@@ -81,6 +84,9 @@ JitConstants MoE3GemmInt3Gemm::get_jit_constants(const RuntimeParams& params) co
 std::string MoE3GemmInt3Gemm::get_build_options(const RuntimeParams& params) const {
     auto options = KernelGenerator::get_build_options(params);
     if (params.get_device_info().arch < gpu_arch::xe3) {
+        if (m_max_rows != 0) {
+            return options;  // The small-M path always uses one 16-column block per subgroup.
+        }
         const auto group_size = MoE3GemmDynQuan::get_activation_group_size(params, m_proj);
         return get_tile_nb(params.get_device_info(), m_proj, group_size) == 2 ? options + " -cl-intel-256-GRF-per-thread" : options;
     }

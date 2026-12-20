@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstddef>
+#include <string>
 
 #include "../utils/kernel_generator.hpp"
 #include "intel_gpu/graph/kernel_impl_params.hpp"
@@ -27,11 +28,13 @@ public:
     // activation_group_size: the one the kernels are built with (MoE3GemmDynQuan::get_activation_group_size())
     static size_t get_tile_nb(const cldnn::device_info& info, Projection proj, size_t activation_group_size);
 
-    // gate: the gate GEMM of GATE_UP, with the act(gate) * up epilogue, rather than the up GEMM
-    explicit MoE3GemmInt3Gemm(Projection proj, bool gate = false)
-        : KernelGenerator("moe_3gemm_int3_gemm", get_kernel_suffix(proj, gate)),
+    // gate: the gate GEMM of GATE_UP, with the act(gate) * up epilogue, rather than the up GEMM.
+    // max_rows: build the token-specific small-M DPAS path for exactly this many tokens; zero keeps the large-M kernel.
+    explicit MoE3GemmInt3Gemm(Projection proj, bool gate = false, size_t max_rows = 0)
+        : KernelGenerator("moe_3gemm_int3_gemm", get_kernel_suffix(proj, gate, max_rows)),
           m_proj(proj),
-          m_gate(gate) {}
+          m_gate(gate),
+          m_max_rows(max_rows) {}
 
     // Whether the kernels support this MoE: activations quantized by MoE3GemmDynQuan, u3 weights with a u8/i8 zero
     // point (scalar or shaped like the scales), f16 scales and weight groups a multiple of 64 values, on Xe2+ with DPAS.
@@ -41,15 +44,17 @@ public:
     static size_t get_max_tiles(size_t num_experts, size_t rows);
 
 protected:
-    static const char* get_kernel_suffix(Projection proj, bool gate) {
-        if (proj == Projection::DOWN) {
-            return "down";
+    static std::string get_kernel_suffix(Projection proj, bool gate, size_t max_rows) {
+        std::string suffix = proj == Projection::DOWN ? "down" : gate ? "gate" : "up";
+        if (max_rows != 0) {
+            suffix += "_m" + std::to_string(max_rows);
         }
-        return gate ? "gate" : "up";
+        return suffix;
     }
 
     Projection m_proj;
     bool m_gate;
+    size_t m_max_rows;
 
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override;
     [[nodiscard]] std::string get_build_options(const RuntimeParams& params) const override;
