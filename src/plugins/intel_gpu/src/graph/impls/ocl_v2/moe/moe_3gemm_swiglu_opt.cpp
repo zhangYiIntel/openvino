@@ -3017,14 +3017,25 @@ public:
         static const bool enabled = std::getenv("OV_GPU_MOE_SPLIT_DEMAND") != nullptr;
         return enabled;
     }
+    // Largest token count that takes the split path (OV_GPU_MOE_SPLIT_DEMAND_MAX_TOKENS, default 8: the verification steps of the speculative decoding)
+    static size_t int3_split_demand_max_tokens() {
+        static const size_t max_tokens = [] {
+            const char* v = std::getenv("OV_GPU_MOE_SPLIT_DEMAND_MAX_TOKENS");
+            return v && *v ? static_cast<size_t>(std::max(1, std::atoi(v))) : size_t{8};
+        }();
+        return max_tokens;
+    }
 
     // The lookup of the split path: assigns the slots, leaves the loads of the misses in `pending`, and prepares the two pair masks. nullptr = fall back.
     memory::ptr acquire_split_demand(cldnn::stream& stream,
                                      typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
                                      scratch_buffers& scratch,
                                      size_t pairs,
+                                     size_t token_num,
                                      std::vector<std::pair<size_t, size_t>>& pending) {
-        const size_t topk_count = instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config.top_k;  // one token
+        const size_t max_topk = instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config.top_k;
+        const size_t topk_count = token_num * max_topk;
+        const size_t pairs_per_token = pairs / token_num;  // top_k, plus the shared expert when it runs in the routed slots
         stream.finish();
         std::vector<uint32_t> expert_ids(topk_count);
         scratch.topk_id->copy_to(stream, expert_ids.data(), 0, 0, topk_count * sizeof(uint32_t), true);
@@ -3051,13 +3062,15 @@ public:
         _expert_index_buffer->copy_from(stream, slots_u32.data(), 0, 0, topk_bytes, true);
         scratch._expert_index_buffer = _expert_index_buffer;
 
-        // The shared expert in the routed slots (pair index top_k) is resident: it goes with the first dispatch
+        // The shared expert in the routed slots (pair index top_k of each token) is resident: it goes with the first dispatch.
+        // A pair is (token, slot): the kernel reads its expert at [token * top_k + slot] and its mask at [token * pairs_per_token + slot]
         std::vector<int32_t> resident(pairs, 1), missing(pairs, 0);
         for (const auto& [expert, slot] : lease->pending) {
             for (size_t i = 0; i < topk_count; ++i) {
                 if (expert_ids[i] == expert) {
-                    resident[i] = 0;
-                    missing[i] = 1;
+                    const size_t pair = (i / max_topk) * pairs_per_token + i % max_topk;
+                    resident[pair] = 0;
+                    missing[pair] = 1;
                 }
             }
         }
@@ -3115,10 +3128,10 @@ public:
 #    else
         const bool split_les = false;
 #    endif
-        const bool split = !split_les && int3_split_demand_enabled() && token_num == 1 && _weight_provider->is_offloaded() &&
+        const bool split = !split_les && int3_split_demand_enabled() && token_num <= int3_split_demand_max_tokens() && _weight_provider->is_offloaded() &&
                            _weight_provider->supports_deferred_loads() && int3_gemv_gate_up_masked->kernel != nullptr && int3_gemv_down_masked->kernel != nullptr;
         auto expert_ids = split_les ? scratch.topk_id
-                                    : (split ? acquire_split_demand(stream, instance, scratch, pairs, pending)
+                                    : (split ? acquire_split_demand(stream, instance, scratch, pairs, token_num, pending)
                                              : get_batched_gemv_expert_ids(stream, instance, scratch, token_num));
         if (!expert_ids) {
             return exec_batched_gemv_fallback(events, stream, instance, scratch, token_num);
