@@ -4,6 +4,7 @@
 
 // clang-format off
 #include <algorithm>
+#include <cstring>
 #include <cmath>
 #include <numeric>
 #include <chrono>
@@ -1164,7 +1165,7 @@ public:
         for (size_t i = 0; i < lease->size(); i++) {
             slots_u32[i] = static_cast<uint32_t>((*lease)[i]);
         }
-        _expert_index_buffer->copy_from(stream, slots_u32.data(), 0, 0, topk_bytes, true);
+        write_host_buffer(stream, _expert_index_buffer, slots_u32.data(), topk_bytes);
         scratch._expert_index_buffer = _expert_index_buffer;
 
         set_otd_weight_pointers(instance, scratch);
@@ -1210,7 +1211,7 @@ public:
         for (size_t i = 0; i < lease->size(); i++) {
             slots_u32[i] = static_cast<uint32_t>((*lease)[i]);
         }
-        _expert_index_buffer->copy_from(stream, slots_u32.data(), 0, 0, topk_bytes, true);
+        write_host_buffer(stream, _expert_index_buffer, slots_u32.data(), topk_bytes);
         batch_mem_ptr = _expert_index_buffer;
         needs_fallback = false;
     }
@@ -2153,12 +2154,37 @@ public:
         // Per-expert masks feed only the per-expert onednn loop, which the other paths fall back to only with offloaded
         // experts. Creating them costs two sub-buffers per expert in every layer (~0.4 ms per layer for 256 experts), so a
         // single-token step creates them only when it falls back (exec_per_expert_onednn_linear).
-        const bool needs_expert_masks = select_impl(token_num) == MoeGemmImpl::per_expert_onednn || _weight_provider->is_offloaded();
+        // The multi-token steps of the batched GEMV decode path (the verification of speculative decoding) never read the masks either: building them
+        // costs 2 x num_expert sub-buffers in every layer of every step (~0.2 ms per layer, ~10 ms per verification step with 512 experts). Their fallbacks to the
+        // per-expert paths create them on demand (scratch is local to one execution, so the token count of the masks is always the current one).
+        static const bool lazy_masks = [] {
+            const char* v = std::getenv("OV_GPU_MOE_LAZY_MASKS");
+            return !(v && v[0] == '0');
+        }();
+        const bool gemv_step = lazy_masks && token_num <= batched_gemv_threshold &&
+                               (decode_impl == MoeGemmImpl::batched_gemv || decode_impl == MoeGemmImpl::int3_batched_gemv);
+        const bool needs_expert_masks = select_impl(token_num) == MoeGemmImpl::per_expert_onednn || (_weight_provider->is_offloaded() && !gemv_step);
         if (token_num > 1 && needs_expert_masks) {
             prepare_expert_masks(instance, scratch, token_num);
         }
 
         prepare_weight_pointers(instance, scratch);
+    }
+
+    // The small index/mask buffers of the GEMV decode paths are usm_host: write them through the host pointer instead of a blocking clEnqueueMemcpyINTEL
+    // (about 18 us per write, three or more per layer). The host has synchronised with the queue (topk readback) before it writes, so no kernel is still
+    // reading the buffer of this layer. OV_GPU_MOE_HOST_WRITE=0 restores the enqueue.
+    static void write_host_buffer(cldnn::stream& stream, const memory::ptr& mem, const void* src, size_t bytes) {
+        static const bool host_write = [] {
+            const char* v = std::getenv("OV_GPU_MOE_HOST_WRITE");
+            return !(v && v[0] == '0');
+        }();
+        if (host_write && mem->get_allocation_type() == cldnn::allocation_type::usm_host) {
+            mem_lock<uint8_t, mem_lock_type::write> lock(mem, stream);
+            std::memcpy(lock.data(), src, bytes);
+        } else {
+            mem->copy_from(stream, src, 0, 0, bytes, true);
+        }
     }
 
     static void prepare_expert_masks(typed_primitive_inst<moe_3gemm_fused_compressed>& instance, scratch_buffers& scratch, size_t token_num) {
@@ -3059,7 +3085,7 @@ public:
         for (size_t i = 0; i < slots_u32.size(); ++i) {
             slots_u32[i] = static_cast<uint32_t>(lease->slots[i]);
         }
-        _expert_index_buffer->copy_from(stream, slots_u32.data(), 0, 0, topk_bytes, true);
+        write_host_buffer(stream, _expert_index_buffer, slots_u32.data(), topk_bytes);
         scratch._expert_index_buffer = _expert_index_buffer;
 
         // The shared expert in the routed slots (pair index top_k of each token) is resident: it goes with the first dispatch.
@@ -3077,8 +3103,8 @@ public:
         const size_t mask_bytes = pairs * sizeof(int32_t);
         allocate_host(_split_mask_resident, mask_bytes);
         allocate_host(_split_mask_missing, mask_bytes);
-        _split_mask_resident->copy_from(stream, resident.data(), 0, 0, mask_bytes, true);
-        _split_mask_missing->copy_from(stream, missing.data(), 0, 0, mask_bytes, true);
+        write_host_buffer(stream, _split_mask_resident, resident.data(), mask_bytes);
+        write_host_buffer(stream, _split_mask_missing, missing.data(), mask_bytes);
         pending = std::move(lease->pending);
         set_otd_weight_pointers(instance, scratch);
         return _expert_index_buffer;
